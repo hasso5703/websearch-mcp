@@ -153,3 +153,25 @@ class MetaRefreshGzipTest(unittest.TestCase):
             )
             self.assertIsNone(err)
             self.assertTrue(body.startswith(b"hello"))
+
+
+class RedactionTest(unittest.TestCase):
+    def test_credential_query_refused_before_engines(self):
+        from unsloth_mcp_search.web import web_search
+
+        out = web_search(query="api_key=sk-proj-1234567890abcdef1234567890 python")
+        self.assertIn("never sent to search engines", out)
+        self.assertNotIn("sk-proj", out)
+
+    def test_overlong_query_refused(self):
+        from unsloth_mcp_search.web import web_search
+
+        self.assertIn("over 2000 characters", web_search(query="x" * 2001))
+
+    def test_plain_query_unchanged(self):
+        from unsloth_mcp_search._redaction import _sanitize_public_query
+
+        self.assertEqual(
+            _sanitize_public_query("best python framework", credentials_only=True),
+            "best python framework",
+        )

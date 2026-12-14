@@ -50,6 +50,9 @@ _MAX_WEB_PDF_PAGES = 50
 # for the whole TTL, so a length floor keeps them out of the cache.
 _FETCH_CACHE_MIN_CHARS = 400
 
+# Bounds the credential scan; no search engine uses a query this long.
+_SEARCH_QUERY_MAX_CHARS = 2000
+
 # Set to "1" behind an enterprise proxy that needs the hostname in CONNECT for
 # policy and TLS interception; disables DNS pinning (weakens rebinding defense).
 # Only honored when urllib actually routes the request through a configured
@@ -1505,6 +1508,24 @@ def web_search(
         return text
 
     if not query or not query.strip():
+        return "No query provided."
+    if len(query) > _SEARCH_QUERY_MAX_CHARS:
+        return (
+            f"Search skipped: the query is over {_SEARCH_QUERY_MAX_CHARS} characters. "
+            "Search again with only the key terms."
+        )
+    # Never send a credential the model pasted into the query to the engines;
+    # sanitize before the cache too, so the secret is not kept as a cache key.
+    from ._redaction import _sanitize_public_query
+
+    try:
+        query = _sanitize_public_query(query, credentials_only=True)
+    except ValueError:
+        return (
+            "Search skipped: the query held a key, token or password, which is "
+            "never sent to search engines. Search again without it."
+        )
+    if not query.strip():
         return "No query provided."
     cache_key = ("query", query.strip(), max_results)
     return governor.run_search(
