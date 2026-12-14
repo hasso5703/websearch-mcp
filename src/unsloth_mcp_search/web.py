@@ -54,6 +54,8 @@ _FETCH_CACHE_MIN_CHARS = 400
 # Only honored when urllib actually routes the request through a configured
 # proxy; a direct fetch stays pinned to the validated IP either way.
 _DISABLE_DNS_PINNING_ENV = "UNSLOTH_MCP_DISABLE_DNS_PINNING"
+# How a lookup that found no address starts, as opposed to a refused one.
+_RESOLVE_FAILED = "Failed to resolve host"
 
 # A search that ran but produced nothing usable. Not a tool error. Kept as the
 # upstream two-entry tuple; the second entry is only produced by Studio's
@@ -170,34 +172,156 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS connection that connects to a pinned IP but uses SNI for the hostname."""
+# Ceiling on one probe dial, and on the whole probe pass as a fraction of the timeout.
+_PINNED_DIAL_TIMEOUT = 1.0
+_PINNED_PROBE_BUDGET = 0.25
 
-    def __init__(self, host: str, *, sni_hostname: str, **kwargs):
+
+def _pinned_create_connection(addresses, origin = None):
+    """``socket.create_connection`` that walks *addresses* instead of resolving.
+
+    Pinning to one validated address dropped the walk every other client gets. Walking
+    here rather than around ``opener.open`` keeps the caller's timeout covering one
+    whole response. A direct dial of *origin*, a name sent on for a proxy, walks them
+    too: the opener reads the proxy settings again, and must not look the name up afresh.
+    """
+    import socket
+
+    def create(
+        address,
+        timeout = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address = None,
+    ):
+        if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+            timeout = socket.getdefaulttimeout()
+        # A proxy dial is not an origin dial, and callers withhold the addresses for it.
+        if address[0] not in addresses and address[0] != origin:
+            return socket.create_connection(address, timeout, source_address)
+        if not addresses:
+            raise OSError(f"{origin} did not resolve here and no proxy took it")
+
+        port = address[1]
+        expiry = None if timeout is None else time.monotonic() + timeout
+        probe_timeout = (
+            None
+            if timeout is None
+            else min(
+                timeout * _PINNED_PROBE_BUDGET / len(addresses),
+                _PINNED_DIAL_TIMEOUT,
+            )
+        )
+        error = None
+        # A brief look at every address first, so one silent address cannot block the rest.
+        passes = (True, False) if len(addresses) > 1 and timeout is not None else (False,)
+        for probe in passes:
+            for index, ip in enumerate(addresses):
+                if timeout is None:
+                    dial_timeout = None
+                elif probe:
+                    dial_timeout = probe_timeout
+                else:
+                    # An overrun leaves nothing; zero still attempts, negative raises.
+                    dial_timeout = max(
+                        (expiry - time.monotonic()) / (len(addresses) - index),
+                        0,
+                    )
+                try:
+                    sock = socket.create_connection((ip, port), dial_timeout, source_address)
+                except OSError as exc:
+                    error = exc
+                    continue
+                # create_connection leaves the caller's timeout on the socket, not its own.
+                sock.settimeout(timeout)
+                return sock
+        raise error
+
+    return create
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection to a pinned IP, using a different hostname for SNI and
+    cert verification.
+
+    SSRF IP-pinning rewrites URLs to raw IPs; a normal HTTPSConnection would then
+    send no SNI and verify the cert against the IP (both fail). This splits the
+    concerns: TCP connects to a validated IP, TLS uses ``sni_hostname``.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        sni_hostname: str,
+        addresses = (),
+        origin = None,
+        **kwargs,
+    ):
         super().__init__(host, **kwargs)
         self._sni_hostname = sni_hostname
+        if addresses or origin:
+            self._create_connection = _pinned_create_connection(tuple(addresses), origin)
 
     def connect(self):
         http.client.HTTPConnection.connect(self)
+        # TLS handshake with the real hostname for SNI + cert verification.
         self.sock = self._context.wrap_socket(
             self.sock,
-            server_hostname=self._sni_hostname,
+            server_hostname = self._sni_hostname,
         )
 
 
 class _SNIHTTPSHandler(urllib.request.HTTPSHandler):
-    """HTTPS handler returning a _PinnedHTTPSConnection bound to the original hostname."""
+    """HTTPS handler sending the correct SNI hostname during TLS handshake.
 
-    def __init__(self, hostname: str):
-        super().__init__(context=_tls_ctx)
+    SSRF IP-pinning breaks SNI and cert verification; this returns a
+    ``_PinnedHTTPSConnection`` that connects to the pinned IP but verifies TLS
+    against the original hostname. *addresses* are every validated address, pinned
+    one first, for ``_pinned_create_connection`` to walk.
+    """
+
+    def __init__(
+        self,
+        hostname: str,
+        addresses = (),
+        origin = None,
+    ):
+        super().__init__(context = _tls_ctx)
         self._sni_hostname = hostname
+        self._addresses = tuple(addresses)
+        self._origin = origin
 
     def https_open(self, req):
         return self.do_open(self._sni_connection, req)
 
     def _sni_connection(self, host, **kwargs):
         kwargs["context"] = _tls_ctx
-        return _PinnedHTTPSConnection(host, sni_hostname=self._sni_hostname, **kwargs)
+        return _PinnedHTTPSConnection(
+            host,
+            sni_hostname = self._sni_hostname,
+            addresses = self._addresses,
+            origin = self._origin,
+            **kwargs,
+        )
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(
+        self,
+        addresses = (),
+        origin = None,
+    ):
+        super().__init__()
+        self._addresses = tuple(addresses)
+        self._origin = origin
+
+    def http_open(self, req):
+        return self.do_open(self._pinned_connection, req)
+
+    def _pinned_connection(self, host, **kwargs):
+        conn = http.client.HTTPConnection(host, **kwargs)
+        if self._addresses or self._origin:
+            conn._create_connection = _pinned_create_connection(self._addresses, self._origin)
+        return conn
 
 
 _META_CHARSET_SCAN_BYTES = 2048
@@ -576,12 +700,12 @@ def _explicit_proxy_applies(scheme: str, host: str) -> bool:
         return False
 
 
-def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, str]:
+def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, list[str]]:
     """Resolve *hostname*, reject non-public IPs, return a pinned IP string.
 
-    Returns ``(ok, reason_or_empty, resolved_ip)``. The caller should connect
-    to *resolved_ip* (with a ``Host`` header) to prevent DNS rebinding between
-    validation and the actual fetch.
+    Returns ``(ok, reason_or_empty, resolved_ips)``: every validated address,
+    for the caller to pin and walk (with a ``Host`` header) instead of
+    resolving again, which is the DNS-rebinding window.
     """
     import ipaddress
     import socket
@@ -590,11 +714,12 @@ def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, str
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as e:
         # IDNA encoding rejects a hostname with UnicodeError, not OSError.
-        return False, f"Failed to resolve host: {e}", ""
+        return False, f"{_RESOLVE_FAILED}: {e}", []
 
     if not infos:
-        return False, f"Failed to resolve host: no addresses for {hostname!r}", ""
+        return False, f"{_RESOLVE_FAILED}: no addresses for {hostname!r}", []
 
+    resolved: list[str] = []
     for *_, sockaddr in infos:
         ip = ipaddress.ip_address(sockaddr[0])
         # `not ip.is_global` is the source of truth (also rejects CGNAT and
@@ -608,11 +733,11 @@ def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, str
             or ip.is_reserved
             or ip.is_unspecified
         ):
-            return False, f"Blocked: refusing to fetch non-public address {ip}.", ""
+            return False, f"Blocked: refusing to fetch non-public address {ip}.", []
 
-    # Return the first resolved address for pinning.
-    first_ip = infos[0][4][0]
-    return True, "", first_ip
+        if sockaddr[0] not in resolved:
+            resolved.append(sockaddr[0])
+    return True, "", resolved
 
 
 def _fetch_budget_exceeded(deadline: float | None) -> str | None:
@@ -646,7 +771,7 @@ def _resolve_with_budget(hostname: str, port: int, deadline: float | None):
     """
     budget_error = _fetch_budget_exceeded(deadline)
     if budget_error is not None:
-        return False, budget_error, ""
+        return False, budget_error, []
     if deadline is None:
         return _validate_and_resolve_host(hostname, port)
 
@@ -656,13 +781,13 @@ def _resolve_with_budget(hostname: str, port: int, deadline: float | None):
         try:
             result.put(_validate_and_resolve_host(hostname, port))
         except Exception as exc:  # defensive: never let the worker die silently
-            result.put((False, f"Failed to resolve host: {exc}", ""))
+            result.put((False, f"{_RESOLVE_FAILED}: {exc}", []))
 
     threading.Thread(target=_resolve, name="web-fetch-dns", daemon=True).start()
     while True:
         budget_error = _fetch_budget_exceeded(deadline)
         if budget_error is not None:
-            return False, budget_error, ""
+            return False, budget_error, []
         try:
             return result.get(timeout=0.05)
         except queue.Empty:
@@ -712,6 +837,12 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None):
     return None, b"".join(chunks)
 
 
+
+def _pinned_netloc(ip: str, port: int | None) -> str:
+    host = f"[{ip}]" if ":" in ip else ip
+    return f"{host}:{port}" if port else host
+
+
 def _is_bot_check(status: int, headers) -> bool:
     """Whether a refusal came from a bot check (Cloudflare, DataDome, Akamai), not the site."""
     if headers is None:
@@ -758,12 +889,6 @@ def _fetch_url_raw(
         return reason, "", ""
 
     # _check_url_access already parsed this and read .port, so this cannot raise.
-    parsed = urlparse(url)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    ok, reason, pinned_ip = _resolve_with_budget(canonical_host, port, deadline)
-    if not ok:
-        return reason, "", ""
-
     try:
         from urllib.error import HTTPError as _HTTPError
         from urllib.parse import quote, urljoin, urlunparse
@@ -792,18 +917,32 @@ def _fetch_url_raw(
             # carries an IP, which no NO_PROXY entry matches, so the opener
             # below has to carry the decision rather than re-derive it.
             proxied = _explicit_proxy_applies(cp.scheme, validated_netloc)
-            if os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1" and proxied:
+            # Resolved after routing, per hop: every validated address is
+            # pinned and walked, never re-resolved at dial time.
+            ok, reason, pinned_ips = _resolve_with_budget(
+                current_host, cp.port or (443 if cp.scheme == "https" else 80), deadline
+            )
+            if not ok:
+                return reason, "", ""
+            named = proxied and os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1"
+            if named:
                 # Enterprise proxies need the hostname in CONNECT for policy
                 # and TLS interception, and they resolve it, so nothing rebinds
                 # behind us.
                 request_url = urlunparse(cp._replace(netloc=validated_netloc))
             else:
-                # Pin to the validated IP to prevent DNS rebinding.
-                ip_str = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-                ip_netloc = f"{ip_str}:{cp.port}" if cp.port else ip_str
-                request_url = urlunparse(cp._replace(netloc=ip_netloc))
+                # Pin the first validated IP against DNS rebinding; the
+                # handlers walk the rest if it is dead.
+                request_url = urlunparse(cp._replace(netloc=_pinned_netloc(pinned_ips[0], cp.port)))
 
-            handlers = [_NoRedirect, _SNIHTTPSHandler(current_host)]
+            # The proxy makes the origin connection, to the one address the URL pins.
+            walk = () if proxied and not named else tuple(pinned_ips)
+            origin = current_host if named else None
+            handlers = [
+                _NoRedirect,
+                _SNIHTTPSHandler(current_host, walk, origin),
+                _PinnedHTTPHandler(walk, origin),
+            ]
             if not proxied:
                 # An empty ProxyHandler is the documented way to opt a request
                 # out.
@@ -835,11 +974,6 @@ def _fetch_url_raw(
                 allowed, gate_reason, redirect_host = _check_url_access(current_url)
                 if not allowed:
                     return gate_reason, "", ""
-                rp = urlparse(current_url)
-                rp_port = rp.port or (443 if rp.scheme == "https" else 80)
-                ok2, reason2, pinned_ip = _resolve_with_budget(redirect_host, rp_port, deadline)
-                if not ok2:
-                    return reason2, "", ""
                 current_host = redirect_host
                 continue
 

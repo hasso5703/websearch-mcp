@@ -92,3 +92,30 @@ class PaginationTest(unittest.TestCase):
         self.assertEqual(last, "x" * 8000)
         self.assertIn("past the end", _truncate_page_text(text, 16000, start=99999))
         self.assertEqual(_truncate_page_text("short", 16000), "short")
+
+
+class MultiAddressTest(unittest.TestCase):
+    def test_pinned_walk_skips_dead_address(self):
+        import socket
+
+        from unsloth_mcp_search.web import _pinned_create_connection
+
+        server = socket.socket()
+        server.bind(("127.0.0.2", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        try:
+            create = _pinned_create_connection(("127.0.0.1", "127.0.0.2"))
+            sock = create(("127.0.0.1", port), timeout=5)
+            self.assertEqual(sock.getpeername()[0], "127.0.0.2")
+            sock.close()
+        finally:
+            server.close()
+
+    def test_validate_rejects_non_public(self):
+        from unsloth_mcp_search.web import _validate_and_resolve_host
+
+        ok, reason, ips = _validate_and_resolve_host("127.0.0.1", 80)
+        self.assertFalse(ok)
+        self.assertEqual(ips, [])
+        self.assertIn("non-public", reason)
