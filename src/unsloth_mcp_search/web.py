@@ -375,7 +375,7 @@ def _sniff_meta_charset(head: bytes, content_type: str) -> str | None:
     return prolog and _whatwg_codec(prolog.group(1))
 
 
-def _extract_pdf_text(data: bytes) -> str:
+def _extract_pdf_text(data: bytes, max_chars: int = _MAX_PAGE_CHARS) -> str:
     """Extract page-delimited text from PDF bytes.
 
     Upstream routes this through Studio's RAG parser (pymupdf); a standalone
@@ -423,7 +423,7 @@ def _extract_pdf_text(data: bytes) -> str:
         limits.append(f"page processing capped at {_MAX_WEB_PDF_PAGES} pages")
     if limits:
         marker = f"\n\n... (PDF extraction {'; '.join(limits)})"
-        text = text[: _MAX_PAGE_CHARS - len(marker)].rstrip() + marker
+        text = text[: max_chars - len(marker)].rstrip() + marker
     return text
 
 
@@ -889,7 +889,7 @@ def _fetch_url_raw(
             if budget_error is not None:
                 return budget_error, "", content_type
             try:
-                pdf_text = _extract_pdf_text(raw_bytes)
+                pdf_text = _extract_pdf_text(raw_bytes, _MAX_FETCH_BYTES)
             except Exception as exc:
                 logger.debug("web PDF text extraction failed (%s)", type(exc).__name__)
                 return "(PDF content could not be read as text)", "", content_type
@@ -993,15 +993,27 @@ def _looks_like_html_document(body: str) -> bool:
     return bool(_HTML_DOCUMENT_RE.match(probe))
 
 
-def _truncate_page_text(text: str, max_chars: int) -> str:
+_PAGE_READ_ON_NOTICE = (
+    '\n\n... (truncated, {} chars total. To read the rest, call web_search '
+    'again with the same url and "start": {}.)'
+)
+
+
+def _truncate_page_text(text: str, max_chars: int, start: int = 0) -> str:
     if not text:
         return "(page returned no readable text)"
-    if len(text) > max_chars:
-        return text[:max_chars] + f"\n\n... (truncated, {len(text)} chars total)"
-    return text
+    start = max(0, start)
+    if start >= len(text):
+        return f"(start {start} is past the end of this page, which has {len(text)} chars)"
+    window = text[start:]
+    if len(window) <= max_chars:
+        return window
+    return window[:max_chars] + _PAGE_READ_ON_NOTICE.format(len(text), start + max_chars)
 
 
-def fetch_page_text(url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 30) -> str:
+def fetch_page_text(
+    url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 30, start: int = 0
+) -> str:
     """Fetch a URL and return readable text content.
 
     HTML responses are converted to Markdown with a main-content heuristic
@@ -1051,13 +1063,14 @@ def fetch_page_text(url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 3
                 return _truncate_page_text(
                     f"README of {url} (fetched via the GitHub README API):\n\n" + readme_body,
                     max_chars,
+                    start,
                 )
 
     raw_file_url = _github_blob_raw_url(url)
     if raw_file_url:
         err, body, _ctype = _fetch_url_raw(raw_file_url, timeout=timeout, deadline=deadline)
         if err is None and body.strip():
-            return _truncate_page_text(body.strip(), max_chars)
+            return _truncate_page_text(body.strip(), max_chars, start)
 
     meta: dict = {}
     err, body, content_type = _fetch_url_raw(
@@ -1078,12 +1091,12 @@ def fetch_page_text(url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 3
     if not is_html:
         # Plain text / markdown / JSON (e.g. raw.githubusercontent.com):
         # converting through the HTML renderer would collapse its whitespace.
-        return _truncate_page_text(body.strip(), max_chars)
+        return _truncate_page_text(body.strip(), max_chars, start)
 
     # Convert HTML to Markdown with the builtin converter (no external deps).
     from ._html_to_md import html_to_markdown
 
-    return _truncate_page_text(html_to_markdown(body, main_content=True), max_chars)
+    return _truncate_page_text(html_to_markdown(body, main_content=True), max_chars, start)
 
 
 def _search_failure_message(exc: BaseException, timeout: int) -> str:
@@ -1167,6 +1180,7 @@ def web_search(
     max_results: int = 5,
     timeout: int = 30,
     url: str | None = None,
+    start: int = 0,
 ) -> str:
     """Search the web (via `ddgs`) or fetch a URL.
 
@@ -1182,13 +1196,13 @@ def web_search(
     """
     if url and url.strip():
         target = url.strip()
-        cached = governor.cache_get(("url", target))
+        cached = governor.cache_get(("url", target, start))
         if cached is not None:
             return cached
         fetch_timeout = 60 if timeout is None else min(timeout, 60)
-        text = fetch_page_text(target, timeout=fetch_timeout)
+        text = fetch_page_text(target, timeout=fetch_timeout, start=start)
         if _is_fetch_cacheable(text):
-            governor.cache_put(("url", target), text)
+            governor.cache_put(("url", target, start), text)
         return text
 
     if not query or not query.strip():

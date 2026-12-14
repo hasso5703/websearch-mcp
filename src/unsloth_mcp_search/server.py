@@ -19,7 +19,7 @@ mcp = FastMCP("unsloth-mcp-search")
 
 
 @mcp.tool()
-def web_search(query: str = "", url: str = "") -> str:
+def web_search(query: str = "", url: str = "", start: int = 0) -> str:
     """Search the web and fetch page content.
 
     Returns snippets for all results when called with `query`. Use the `url`
@@ -30,8 +30,11 @@ def web_search(query: str = "", url: str = "") -> str:
         query: The search query (DuckDuckGo). Ignored if `url` is set.
         url:   A URL to fetch full page content from. When set, performs a
                direct fetch with HTML→Markdown conversion instead of searching.
+        start: Character offset to read from when fetching `url`, for pages
+               longer than one window. A truncated result ends with the
+               `start` value to pass next to read the rest.
     """
-    return _web_search(query=query, url=url or None)
+    return _web_search(query=query, url=url or None, start=start)
 
 
 def main() -> None:

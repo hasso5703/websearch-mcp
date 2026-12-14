@@ -76,3 +76,19 @@ class FetchFixesTest(unittest.TestCase):
         )
         self.assertTrue(_is_bot_check(429, Headers({"cf-mitigated": "challenge"})))
         self.assertFalse(_is_bot_check(404, Headers({"server": "nginx"})))
+
+
+class PaginationTest(unittest.TestCase):
+    def test_truncate_windows(self):
+        from unsloth_mcp_search.web import _truncate_page_text
+
+        text = "x" * 40000
+        first = _truncate_page_text(text, 16000)
+        self.assertIn('"start": 16000', first)
+        self.assertIn("40000 chars total", first)
+        second = _truncate_page_text(text, 16000, start=16000)
+        self.assertIn('"start": 32000', second)
+        last = _truncate_page_text(text, 16000, start=32000)
+        self.assertEqual(last, "x" * 8000)
+        self.assertIn("past the end", _truncate_page_text(text, 16000, start=99999))
+        self.assertEqual(_truncate_page_text("short", 16000), "short")
