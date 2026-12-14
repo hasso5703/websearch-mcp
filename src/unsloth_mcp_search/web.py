@@ -17,6 +17,8 @@ only make sense inside a Studio chat run. The overall fetch deadline is kept.
 from __future__ import annotations
 
 import codecs
+import functools
+import json
 import http.client
 import logging
 import os
@@ -26,6 +28,7 @@ import re
 import ssl
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -70,6 +73,29 @@ EMPTY_SEARCH_RESULTS = (
 )
 # ddgs signals an empty sweep by raising rather than returning [].
 _DDGS_EMPTY_SWEEP = "No results found"
+
+# Not "connection error": DNS failures and refused connections are not resets.
+_DDGS_RESET_MARKERS = (
+    "connection reset",
+    "h2 connection driver error",
+    "server disconnected",
+    "broken pipe",
+    "forcibly closed",  # Windows WSAECONNRESET (10054)
+)
+_DDGS_HTTP1_RETRY_LOCK = threading.Lock()
+# Connect cap per engine: a blocked tier 1 otherwise spends the whole budget,
+# so tier 2 and the Wikipedia fallback never run.
+_SEARCH_CONNECT_TIMEOUT = 10
+_DDGS_CONNECT_TIMEOUT_MARKERS = ("connection timed out", "connecttimeout")
+_DDGS_CONNECT_TIMEOUT_LOCK = threading.Lock()
+_DDGS_PENDING = threading.local()
+
+# Tier 2 runs unless tier 1 found more than Wikipedia; engines in neither
+# tier are never contacted.
+_SEARCH_ENGINE_TIERS = (
+    ("wikipedia", "brave", "duckduckgo", "mojeek", "startpage"),
+    ("grokipedia", "google", "yahoo"),
+)
 
 # Control/undecodable chars, excluding text whitespace and ESC (for ANSI logs).
 # Binary when they exceed 12.5%, after allowing 16 minor encoding glitches.
@@ -1401,34 +1427,380 @@ def fetch_page_text(
     return _truncate_page_text(html_to_markdown(body, main_content=True), max_chars, start)
 
 
+def _is_ddgs_servfail(exc: BaseException) -> bool:
+    # ddgs wraps primp's error as text. Preserve negative answers (NXDOMAIN) and explicit refusals.
+    message = str(exc)
+    return (
+        message.startswith("DNSError:")
+        and " > DNS error: error response: Server Failure" in message
+    )
+
+
 def _search_failure_message(exc: BaseException, timeout: int) -> str:
-    """Turn a ddgs exception into text the model can act on.
-
-    ddgs raises for an empty sweep as well as for refusals, so an unclassified
-    ``Search failed: {exc}`` reports "nothing matched" and "every engine
-    throttled us" the same way. Matched by class name because ddgs is imported
-    lazily.
-
-    The RatelimitException arm is forward-looking: ddgs 9.14.4 defines the
-    class but raises it nowhere, and no engine inspects the status code, so a
-    throttled sweep parses to zero items and arrives here as the empty-sweep
-    DDGSException instead.
-    """
+    """ddgs raises for empty sweeps too, so a generic Search failed message would misreport them."""
     name = type(exc).__name__
     if name == "RatelimitException":
         return (
-            "Search failed: the search engines are rate limiting this machine. "
-            "Wait a minute before searching again, or read a known page "
+            "Search failed: the search engines are rate limiting this machine. Wait a minute "
+            'before searching again, or read a known page directly with {"url": "<URL>"}.'
+        )
+    if name == "TimeoutException" and any(
+        marker in str(exc).lower() for marker in _DDGS_CONNECT_TIMEOUT_MARKERS
+    ):
+        return (
+            "Search failed: the search engines could not be reached within "
+            f"{_search_connect_timeout(timeout):g}s, so they may be blocked on this network. "
+            "Set HTTPS_PROXY to a working proxy, or read a known page "
             'directly with {"url": "<URL>"}.'
         )
     if name == "TimeoutException":
         budget = f" within {timeout}s" if timeout else ""
         return f"Search failed: the search engines did not respond{budget}."
-    # Only the base exception, so a subclass that happens to quote the phrase
-    # stays an error.
+    if _is_ddgs_servfail(exc):
+        return (
+            "Search failed: a DNS lookup failed while contacting a search engine. "
+            "Check your network or VPN DNS settings, or read a known URL directly."
+        )
+    # Only the base exception, so a subclass that happens to quote the phrase stays an error.
     if name == "DDGSException" and _DDGS_EMPTY_SWEEP in str(exc):
         return EMPTY_SEARCH_RESULTS[0]
     return f"Search failed: {exc}"
+
+
+def _search_connect_timeout(timeout) -> float:
+    return min(timeout, _SEARCH_CONNECT_TIMEOUT) if timeout else _SEARCH_CONNECT_TIMEOUT
+
+
+class _PrimpWithConnectTimeout:
+    """``primp`` as ddgs's ``http_client`` sees it, with a connect timeout on every ``Client``."""
+
+    _unsloth_connect_timeout = True
+
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def Client(self, *args, **kwargs):
+        connect = _search_connect_timeout(kwargs.get("timeout"))
+        try:
+            return self._module.Client(*args, **{"connect_timeout": connect, **kwargs})
+        except TypeError:  # primp 0.15 (ddgs 9.8.0) has no connect_timeout
+            return self._module.Client(*args, **kwargs)
+
+
+def _ddgs_wait_recording(
+    fs,
+    timeout = None,
+    return_when = "ALL_COMPLETED",
+):
+    """ddgs's batch ``wait``, unchanged, remembering what was still running after the last batch."""
+    import concurrent.futures
+
+    done, not_done = concurrent.futures.wait(fs, timeout = timeout, return_when = return_when)
+    _DDGS_PENDING.futures = list(not_done)
+    return done, not_done
+
+
+def _ddgs_text(client, query, max_results, backend) -> list:
+    """Keeps slower engines' results that a first failure drops (#15143); executor joins them."""
+    _DDGS_PENDING.futures = []
+    try:
+        results, error = client.text(query, max_results = max_results, backend = backend), None
+    except Exception as exc:  # noqa: BLE001 - re-raised below unless a dropped engine answered
+        results, error = [], exc
+    pending, _DDGS_PENDING.futures = getattr(_DDGS_PENDING, "futures", []), []
+    late = []
+    if len(results) < max_results:
+        for future in pending:
+            if future.done() and not future.cancelled() and future.exception() is None:
+                late.extend(future.result() or [])
+    if late:
+        from ddgs.results import ResultsAggregator
+
+        seen = {r.get("href") for r in results if isinstance(r, dict)}
+        aggregator = ResultsAggregator({"href", "image", "url", "embed_url"})
+        aggregator.extend(late)
+        results = list(results) + [
+            r for r in aggregator.extract_dicts() if r.get("href") not in seen
+        ]
+    if not results and error is not None:
+        raise error
+    return results[:max_results]
+
+
+def _install_ddgs_connect_timeout() -> None:
+    """Cap how long a ddgs engine may take to connect (#15143), leaving the read on the caller's
+    timeout so a slow engine that did connect can still answer late. Applies once; never raises."""
+    try:
+        import concurrent.futures
+
+        from ddgs import ddgs as ddgs_module, http_client
+        with _DDGS_CONNECT_TIMEOUT_LOCK:
+            if not getattr(http_client.primp, "_unsloth_connect_timeout", False):
+                http_client.primp = _PrimpWithConnectTimeout(http_client.primp)
+            if getattr(ddgs_module, "wait", None) is concurrent.futures.wait:
+                ddgs_module.wait = _ddgs_wait_recording
+            try:
+                from ddgs import http_client2
+            except ImportError:
+                return
+            cls = getattr(http_client2, "HttpClient2", None)
+            if cls is None or cls.__dict__.get("_unsloth_connect_timeout"):
+                return
+            orig_init = cls.__init__
+
+            @functools.wraps(orig_init)
+            def __init__(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                import httpx
+
+                current = self.client.timeout
+                self.client.timeout = httpx.Timeout(
+                    connect = _search_connect_timeout(current.connect),
+                    read = current.read,
+                    write = current.write,
+                    pool = current.pool,
+                )
+
+            cls.__init__ = __init__
+            cls._unsloth_connect_timeout = True
+    except Exception:  # noqa: BLE001 - a hardening layer, never a reason to fail a search
+        logger.debug("ddgs connect timeout not installed", exc_info = True)
+
+
+def _resolve_engine_tiers(text_engines) -> list:
+    """Drops engines this ddgs lacks: an unknown name makes ddgs silently re-run as auto."""
+    engines = text_engines or {}
+    resolved = []
+    for tier in _SEARCH_ENGINE_TIERS:
+        live = [
+            name
+            for name in tier
+            if engines.get(name) is not None and not getattr(engines.get(name), "disabled", False)
+        ]
+        if live:
+            resolved.append(",".join(live))
+    return resolved
+
+
+def _class_token(name: str) -> str:
+    return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
+
+
+# Each section.algo leaves a div unclosed, so lxml nests every later result inside it: match the
+# nearest section, and take the next s-desc before the next title (a descendant search takes them all).
+_YAHOO_SECTION_TITLES = (
+    f"//a[{_class_token('s-title')}][ancestor::section[1][{_class_token('algo')}]]"
+)
+_YAHOO_SECTION_SNIPPET = f"following::*[self::p[{_class_token('s-desc')}] or self::a[{_class_token('s-title')}]][1][self::p]"
+
+
+def _install_yahoo_layout_parser(text_engines) -> None:
+    """Parse Yahoo's ``section.algo`` pages, which ddgs 9.8.0-9.16.0 (``div.relsrch`` only) read as
+    empty. ddgs builds engines from this registry by name; ``relsrch`` pages keep ddgs's parser."""
+    yahoo = (text_engines or {}).get("yahoo")
+    if not isinstance(yahoo, type) or getattr(yahoo, "_parses_section_layout", False):
+        return
+
+    class _Yahoo(yahoo):
+        _parses_section_layout = True
+
+        def extract_results(self, html_text):
+            results = super().extract_results(html_text)
+            if results:
+                return results
+            tree = self.extract_tree(self.pre_process_html(html_text))
+            for link in tree.xpath(_YAHOO_SECTION_TITLES):
+                # TextResult strips tags and collapses whitespace on assignment.
+                result = self.result_type()
+                result.title = link.get("aria-label") or "".join(
+                    link.xpath(f".//text()[not(ancestor::span[{_class_token('title-url')}])]")
+                )
+                result.href = link.get("href") or ""
+                snippet = link.xpath(_YAHOO_SECTION_SNIPPET)
+                if snippet:
+                    result.body = snippet[0].xpath("string()")
+                results.append(result)
+            return results
+
+    text_engines["yahoo"] = _Yahoo
+
+
+def _is_connection_reset(exc) -> bool:
+    return any(marker in f"{type(exc).__name__}: {exc}".lower() for marker in _DDGS_RESET_MARKERS)
+
+
+def _ddgs_http1_replay(args, kwargs, config):
+    import httpx
+
+    verify = config["verify"]
+    if isinstance(verify, str):
+        verify = ssl.create_default_context(cafile = verify)
+    with httpx.Client(
+        headers = config["headers"],
+        cookies = config["cookies"],
+        proxy = config["proxy"],
+        timeout = config["timeout"],
+        verify = verify,
+        follow_redirects = config["follow_redirects"],
+        http1 = True,
+        http2 = False,
+    ) as client:
+        resp = client.request(*args, **kwargs)
+        resp.read()
+        return resp
+
+
+def _install_ddgs_http1_retry() -> None:
+    """Retry a connection reset or primp DNS SERVFAIL once with httpx and its system resolver."""
+    try:
+        import inspect
+
+        from ddgs import http_client
+        from ddgs.exceptions import DDGSException
+
+        def _wrapper(response_cls):
+            # ddgs 9.14's primp Response wraps the raw response; 9.8.0's and HttpClient2's take fields.
+            if "status_code" not in inspect.signature(response_cls).parameters:
+                return response_cls
+            return lambda resp: response_cls(
+                status_code = resp.status_code, content = resp.content, text = resp.text
+            )
+
+        targets = [(http_client.HttpClient, _wrapper(http_client.Response), True)]
+        try:
+            from ddgs import http_client2
+        except ImportError:
+            http_client2 = None
+        if http_client2 is not None and hasattr(http_client2, "HttpClient2"):
+            # HttpClient2 does not follow redirects; primp does.
+            targets.append((http_client2.HttpClient2, _wrapper(http_client2.Response), False))
+
+        with _DDGS_HTTP1_RETRY_LOCK:
+            for cls, wrap, follow_redirects in targets:
+                if cls.__dict__.get("_unsloth_http1_retry"):
+                    continue
+                _wrap_ddgs_client(
+                    cls, wrap, follow_redirects, inspect.signature(cls.__init__), DDGSException
+                )
+    except Exception:  # noqa: BLE001 - the retry is a hardening layer, never a reason to fail a search
+        logger.debug("ddgs HTTP/1.1 retry not installed", exc_info = True)
+
+
+def _wrap_ddgs_client(cls, wrap, follow_redirects, signature, ddgs_exception) -> None:
+    orig_init, orig_request = cls.__init__, cls.request
+
+    @functools.wraps(orig_init)
+    def __init__(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        try:
+            bound = signature.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            config = dict(bound.arguments)
+            config.pop("self", None)  # no client -> config -> client cycle
+            self._unsloth_http1_config = config
+        except TypeError:
+            pass
+
+    @functools.wraps(orig_request)
+    def request(self, *args, **kwargs):
+        start = time.monotonic()
+        try:
+            return orig_request(self, *args, **kwargs)
+        except Exception as exc:
+            config = getattr(self, "_unsloth_http1_config", None)
+            dns_servfail = _is_ddgs_servfail(exc)
+            if config is None or not (dns_servfail or _is_connection_reset(exc)):
+                raise
+            timeout = config.get("timeout")
+            if timeout:
+                timeout -= time.monotonic() - start
+                if timeout <= 0:
+                    raise
+            client = getattr(self, "client", None)
+            proxy = config.get("proxy")
+            if dns_servfail:
+                import httpx
+
+                # primp may have taken its proxy from the environment. Keep it on the DNS retry.
+                proxy = proxy or getattr(client, "proxy", None)
+                timeout = httpx.Timeout(timeout, connect = _search_connect_timeout(timeout))
+            # httpx's jar only: primp 0.15 (ddgs 9.8.0) get_cookies aborts the process on a miss.
+            cookies = getattr(client, "cookies", None)
+            # httpx may lack primp's zstd decoder, so let it pick accept-encoding.
+            session = getattr(client, "headers", None) or {}
+            headers = {k: v for k, v in dict(session).items() if k.lower() != "accept-encoding"}
+            replay = {
+                "headers": headers,
+                "cookies": cookies,
+                "proxy": proxy,
+                "timeout": timeout,
+                "verify": config.get("verify", True),
+                "follow_redirects": follow_redirects,
+            }
+            try:
+                return wrap(_ddgs_http1_replay(args, kwargs, replay))
+            except Exception as retry_exc:
+                raise ddgs_exception(
+                    f"{exc}; HTTP/1.1 retry failed: {type(retry_exc).__name__}: {retry_exc}"
+                ) from retry_exc
+
+    cls.__init__, cls.request = __init__, request
+    cls._unsloth_http1_retry = True
+
+
+def _wikipedia_search(query, max_results, timeout, deadline):
+    """search English Wikipedia independently of ddgs through the guarded HTTP fetcher."""
+    # ddgs uses a one-result Wikipedia lookup, so full-text search recovers misses and failures.
+    from html import unescape
+
+    params = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "format": "json",
+            "srlimit": min(max_results, 50),
+            "srnamespace": 0,
+        }
+    )
+    error, body, _ = _fetch_url_raw(
+        "https://en.wikipedia.org/w/api.php?" + params,
+        timeout = timeout,
+        deadline = deadline,
+        extra_headers = {"User-Agent": "unsloth-mcp-search/1.0 (https://github.com/hasso5703/unsloth-mcp-search)"},
+    )
+    if error:
+        raise RuntimeError(error)
+    payload = json.loads(body)
+    if "error" in payload:
+        raise RuntimeError("Wikipedia search API returned an error")
+    return [
+        {
+            "title": item["title"],
+            "href": "https://en.wikipedia.org/wiki/"
+            + urllib.parse.quote(item["title"].replace(" ", "_"), safe = ""),
+            "body": unescape(re.sub(r"<[^>]+>", "", item.get("snippet", ""))),
+        }
+        for item in payload["query"]["search"]
+        if isinstance(item, dict) and isinstance(item.get("title"), str) and item["title"].strip()
+    ]
+
+
+def _is_wikipedia_result(result) -> bool:
+    host = urllib.parse.urlsplit(str(result.get("href") or "").strip()).hostname or ""
+    return host == "wikipedia.org" or host.endswith(".wikipedia.org")
+
+
+def _usable_search_results(results):
+    return [
+        r
+        for r in results
+        if isinstance(r, dict)
+        and _check_url_access(str(r.get("href") or "").strip())[0]
+    ]
 
 
 def _is_fetch_cacheable(text: str) -> bool:
@@ -1439,36 +1811,98 @@ def _is_fetch_cacheable(text: str) -> bool:
 
 
 def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
-    """Run one ddgs sweep and classify the outcome for the governor.
+    """Run the tiered ddgs sweep and classify the outcome for the governor.
 
-    Returns `(status, text)`: OK with formatted snippets; EMPTY when the sweep
-    produced nothing (ddgs also surfaces a rate-limited sweep this way);
-    THROTTLED when ddgs reports a timeout or rate limit; ERROR otherwise. The
-    text is exactly what the caller should receive.
+    Returns `(status, text)`: OK with formatted snippets; EMPTY when nothing
+    usable came back (ddgs also surfaces a rate-limited sweep this way);
+    THROTTLED when ddgs reports a timeout or rate limit; ERROR otherwise.
+    The text is exactly what the caller should receive.
+
+    Engine tiers share one deadline (the governor's hard budget, passed in as
+    `timeout`), so a slow tier 1 cannot starve tier 2 or the Wikipedia
+    fallback; each tier gets a fresh client capped at the time left.
     """
+    deadline = time.monotonic() + timeout if timeout else None
+    results: list = []
+    last_error: BaseException | None = None
+    wikipedia_fallback = False
     try:
         from ddgs import DDGS
+        from ddgs.engines import ENGINES
 
-        results = DDGS(timeout=timeout).text(query, max_results=max_results)
-    except Exception as e:  # noqa: BLE001 - returned as tool text, never raised
-        name = type(e).__name__
-        status = THROTTLED if name in ("RatelimitException", "TimeoutException") else ERROR
-        return status, _search_failure_message(e, timeout)
+        text_engines = ENGINES.get("text") or {}
+        _install_yahoo_layout_parser(text_engines)
+        _install_ddgs_http1_retry()
+        _install_ddgs_connect_timeout()
+        engine_tiers = _resolve_engine_tiers(text_engines)
+        if not engine_tiers:
+            raise RuntimeError("no approved search engine is available.")
+        for backend in engine_tiers:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                client = DDGS(timeout=remaining)
+            else:
+                client = DDGS(timeout=timeout)
+            try:
+                candidates = _ddgs_text(client, query, max_results, backend)
+                found = _usable_search_results(candidates)
+            except Exception as exc:  # noqa: BLE001 - try the next tier first
+                last_error = exc
+                continue
+            seen = {r.get("href") for r in results}
+            results += [r for r in found if r.get("href") not in seen]
+            if not all(_is_wikipedia_result(r) for r in results):
+                break
+    except Exception as exc:  # noqa: BLE001 - classified below / Wikipedia fallback
+        last_error = exc
 
     if not results:
+        remaining = deadline - time.monotonic() if deadline else 5.0
+        if remaining > 0:
+            try:
+                fallback_timeout = min(remaining, 5.0)
+                fallback_deadline = time.monotonic() + fallback_timeout
+                if deadline is not None:
+                    fallback_deadline = min(fallback_deadline, deadline)
+                results = _usable_search_results(
+                    _wikipedia_search(query, max_results, fallback_timeout, fallback_deadline)
+                )
+                wikipedia_fallback = bool(results)
+            except Exception:
+                logger.debug("Independent Wikipedia search failed", exc_info=True)
+
+    if not results:
+        if last_error is not None:
+            name = type(last_error).__name__
+            status = (
+                THROTTLED
+                if name in ("RatelimitException", "TimeoutException")
+                or _is_ddgs_servfail(last_error)
+                else ERROR
+            )
+            text = _search_failure_message(last_error, timeout)
+            if text == EMPTY_SEARCH_RESULTS[0]:
+                return EMPTY, text
+            return status, text
         return EMPTY, EMPTY_SEARCH_RESULTS[0]
+
     parts = []
-    for r in results:
+    for r in results[:max_results]:
+        href = str(r.get("href") or "").strip()
         # Collapse whitespace in title and snippet (as upstream does) so a
         # multi-line value cannot break the Title/URL/Snippet framing.
-        title = " ".join(str(r.get("title") or "").split())
+        title = " ".join(str(r.get("title") or href).split())
         snippet = " ".join(str(r.get("body") or "").split())
-        parts.append(
-            f"Title: {title}\n"
-            f"URL: {r.get('href', '')}\n"
-            f"Snippet: {snippet}"
-        )
+        parts.append(f"Title: {title}\nURL: {href}\nSnippet: {snippet}")
     text = "\n\n---\n\n".join(parts)
+    if wikipedia_fallback:
+        text = (
+            "General web search was unavailable or returned no usable results. "
+            "These are Wikipedia-only encyclopedia results, not current web coverage.\n\n"
+            + text
+        )
     text += (
         "\n\n---\n\nIMPORTANT: These are only short snippets. "
         "To get the full page content, call web_search with "
@@ -1528,6 +1962,10 @@ def web_search(
     if not query.strip():
         return "No query provided."
     cache_key = ("query", query.strip(), max_results)
+    # The tiered sweep shares one deadline; cap it at the governor's hard
+    # budget so tiers + Wikipedia fallback finish inside it instead of being
+    # cut off by it.
+    search_timeout = timeout if timeout is None else min(timeout, governor.budget_s)
     return governor.run_search(
-        lambda: _raw_search(query, max_results, timeout), cache_key
+        lambda: _raw_search(query, max_results, search_timeout), cache_key
     )

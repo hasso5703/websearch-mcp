@@ -14,7 +14,9 @@ dependencies = [
   # mcp 2.x removed `mcp.server.fastmcp` (renamed MCPServer), which server.py
   # imports; the 1.x branch is in maintenance and still gets security fixes.
   "mcp[cli]>=1.0.0,<2",
-  "ddgs>=9.0.0",
+  # Pinned to upstream's version: web.py carries monkeypatches against ddgs
+  # internals (engines registry, http_client/http_client2, Yahoo layout).
+  "ddgs==9.14.4",
   # PDF text extraction. Upstream uses Studio's RAG parser (pymupdf, ~50 MB);
   # pypdf is pure Python and text-only, which is all this server needs.
   "pypdf>=5.0.0",

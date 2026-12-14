@@ -100,6 +100,11 @@ class _Governor:
     state tracks the engines' mood across the whole session.
     """
 
+    @property
+    def budget_s(self) -> float:
+        """Hard per-search budget, so callers can cap their own deadline to it."""
+        return _BUDGET_S
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: dict[object, tuple[float, str]] = {}
