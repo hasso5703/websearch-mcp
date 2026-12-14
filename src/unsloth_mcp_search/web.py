@@ -33,6 +33,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
+from html.parser import HTMLParser
+
 from .governor import EMPTY, ERROR, OK, THROTTLED, governor
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,10 @@ _MAX_FETCH_BYTES = 512 * 1024
 _IRI_PATH_SAFE = "/%:@!$&'()*+,;="
 _IRI_QUERY_SAFE = "/%:@!$&'()*+,;=?"
 
+# News/docs pages can inline megabytes in <head>; HTML reads run to 8 MiB but
+# windowed to _MAX_FETCH_BYTES past the end of <head> (see _HTMLBodyLocator).
+_MAX_HTML_FETCH_BYTES = 8 * 1024 * 1024
+_HTML_CONTENT_START_RE = re.compile(rb"<(main|article|h1)[\s>]", re.IGNORECASE)
 # PDF cross-reference data lives at EOF, so extraction needs the whole body.
 _MAX_PDF_FETCH_BYTES = 10 * 1024 * 1024
 _MAX_WEB_PDF_PAGES = 50
@@ -946,6 +952,165 @@ def _resolve_with_budget(hostname: str, port: int, deadline: float | None):
             continue
 
 
+class _HTMLBodyLocator(HTMLParser):
+    """locate the explicit or implied document body without matching markup inside head content."""
+
+    _PENDING_LIMIT = 65536
+    _CDATA_TAIL_BYTES = 64
+    _HEAD_ELEMENTS = frozenset(
+        {
+            "base",
+            "basefont",
+            "bgsound",
+            "link",
+            "meta",
+            "noframes",
+            "noscript",
+            "script",
+            "style",
+            "template",
+            "title",
+        }
+    )
+    _HEAD_TEXT_ELEMENTS = frozenset({"noframes", "noscript", "script", "style", "title"})
+
+    def __init__(self, charset = None):
+        super().__init__(convert_charrefs = False)
+        self.body_at = None
+        self._absolute_offset = 0
+        self._head_text_depth = 0
+        self._template_depth = 0
+        self._prefix = b""
+        self._decoder = None
+        self._codec = "latin-1"
+        self._deferred = []
+        self._deferred_chars = 0
+        try:
+            codec = codecs.lookup(charset).name if charset else None
+        except (LookupError, ValueError):
+            codec = None
+        if codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"):
+            self._codec = codec if codec.endswith(("-le", "-be")) else codec + "-le"
+
+    def feed_bytes(self, data):
+        if self._decoder is None:
+            self._prefix += data
+            if len(self._prefix) < 4:
+                return
+            data, self._prefix = self._prefix, b""
+            for bom, codec in (
+                (codecs.BOM_UTF32_LE, "utf-32-le"),
+                (codecs.BOM_UTF32_BE, "utf-32-be"),
+                (codecs.BOM_UTF16_LE, "utf-16-le"),
+                (codecs.BOM_UTF16_BE, "utf-16-be"),
+            ):
+                if data.startswith(bom):
+                    self._codec = codec
+                    self._absolute_offset = len(bom)
+                    data = data[len(bom) :]
+                    break
+            self._decoder = codecs.getincrementaldecoder(self._codec)(errors = "replace")
+        decoded = self._decoder.decode(data)
+        if len(self.rawdata) > self._PENDING_LIMIT and not self.cdata_elem:
+            self._deferred.append(decoded)
+            self._deferred_chars += len(decoded)
+            if self._deferred_chars < len(self.rawdata):
+                return
+            decoded = "".join(self._deferred)
+            self._deferred.clear()
+            self._deferred_chars = 0
+        self.feed(decoded)
+        if self.body_at is not None or len(self.rawdata) <= self._PENDING_LIMIT:
+            return
+        if self.cdata_elem:
+            discard = len(self.rawdata) - self._CDATA_TAIL_BYTES
+            self.updatepos(0, discard)
+            self.rawdata = self.rawdata[discard:]
+
+    def updatepos(self, i, j):
+        if j > i:
+            self._absolute_offset += (
+                j - i
+                if self._codec == "latin-1"
+                else len(self.rawdata[i:j].encode(self._codec, errors = "replace"))
+            )
+        return super().updatepos(i, j)
+
+    def _offset(self):
+        return self._absolute_offset
+
+    def _mark_body(self):
+        if self.body_at is None:
+            self.body_at = self._offset()
+
+    def handle_starttag(self, tag, attrs):
+        if self.body_at is not None:
+            return
+        if self._template_depth:
+            if tag == "template":
+                self._template_depth += 1
+            return
+        if tag == "template":
+            self._template_depth = 1
+            return
+        if self._head_text_depth:
+            if tag in self._HEAD_TEXT_ELEMENTS:
+                self._head_text_depth += 1
+            return
+        if tag in ("html", "head"):
+            return
+        if tag == "body":
+            self._mark_body()
+            return
+        if tag in self._HEAD_ELEMENTS:
+            if tag in self._HEAD_TEXT_ELEMENTS:
+                self._head_text_depth = 1
+            return
+        self._mark_body()
+
+    def handle_startendtag(self, tag, attrs):
+        if (
+            self.body_at is None
+            and not self._template_depth
+            and not self._head_text_depth
+            and tag not in self._HEAD_ELEMENTS
+            and tag not in ("html", "head")
+        ):
+            self._mark_body()
+
+    def handle_endtag(self, tag):
+        if self.body_at is not None:
+            return
+        if self._template_depth:
+            if tag == "template":
+                self._template_depth -= 1
+            return
+        if self._head_text_depth:
+            if tag in self._HEAD_TEXT_ELEMENTS:
+                self._head_text_depth -= 1
+            return
+        if tag == "head":
+            self._mark_body()
+
+    def handle_data(self, data):
+        if self._offset() == 0 and data.startswith(codecs.BOM_UTF8.decode("latin-1")):
+            data = data[len(codecs.BOM_UTF8) :]
+        if (
+            self.body_at is None
+            and not self._template_depth
+            and not self._head_text_depth
+            and data.strip()
+        ):
+            self._mark_body()
+
+    def handle_entityref(self, name):
+        from html import unescape
+        self.handle_data(unescape("&" + name + ";"))
+
+    def handle_charref(self, name):
+        self.handle_entityref("#" + name)
+
+
 # What _ContentDecoder undoes, and what the fetcher's Accept-Encoding names: with none, any coding is
 # acceptable (RFC 9110 12.5.3), brotli and zstd included.
 _DECODED_CODINGS = ("gzip", "x-gzip", "deflate")
@@ -1020,7 +1185,10 @@ class _ContentDecoder:
         return out
 
 
-def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None, decoder=None):
+def _read_capped_body(
+    resp, max_bytes: int, timeout, deadline: float | None, decoder=None,
+    body_window=None, charset=None,
+):
     """Read up to ``max_bytes`` (decoded, with a ``decoder``), enforcing the
     overall budget between chunks.
 
@@ -1041,9 +1209,17 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None, dec
         read = lambda size: decoder.read(read_wire, size)  # noqa: E731
     chunks = []
     remaining = max_bytes
+    got = 0
+    body_at = None
+    window_end = None
+    fallback_end = None
+    body_locator = _HTMLBodyLocator(charset) if body_window is not None else None
     while remaining > 0:
         budget_error = _fetch_budget_exceeded(deadline)
         if budget_error is not None:
+            if fallback_end is not None:
+                window_end = fallback_end
+                break
             try:
                 resp.close()
             except Exception:
@@ -1057,6 +1233,9 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None, dec
         try:
             chunk = read(min(65536, remaining))
         except Exception as exc:
+            if fallback_end is not None:
+                window_end = fallback_end
+                break
             if decoder is None or not isinstance(exc, (ValueError, zlib.error)):
                 raise
             if decoder.wire > decoder.wire_limit:
@@ -1069,14 +1248,45 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None, dec
             break
         chunks.append(chunk)
         remaining -= len(chunk)
-    budget_error = _fetch_budget_exceeded(deadline)
+        got += len(chunk)
+        if body_locator is not None and body_at is None:
+            try:
+                body_locator.feed_bytes(chunk)
+            except Exception:
+                body_locator = None
+            if body_locator is not None and body_locator.body_at is not None:
+                body_at = body_locator.body_at
+                remaining = max(0, min(remaining, body_at + body_window - got))
+        elif window_end is not None and _HTML_CONTENT_START_RE.search(chunks[-2][-8:] + chunk):
+            window_end = None
+            remaining = min(remaining, body_window)
+        if (
+            not remaining
+            and got < max_bytes
+            and body_at is not None
+            and body_locator._codec == "latin-1"
+            and not _has_pdf_magic(so_far := b"".join(chunks))
+        ):
+            starts = {}
+            for match in _HTML_CONTENT_START_RE.finditer(so_far, body_at):
+                starts.setdefault(match.group(1).lower(), match.start())
+            latest = max(starts.values(), default=None)
+            if latest is None:
+                window_end = fallback_end = got
+                remaining = max_bytes - got
+            elif latest + body_window - got > 65536:
+                fallback_end = got
+                remaining = min(max_bytes, latest + body_window) - got
+    budget_error = _fetch_budget_exceeded(
+        None if fallback_end is not None else deadline
+    )
     if budget_error is not None:
         try:
             resp.close()
         except Exception:
             pass
         return budget_error, b""
-    return None, b"".join(chunks)
+    return None, b"".join(chunks)[:window_end]
 
 
 def _pinned_netloc(ip: str, port: int | None) -> str:
@@ -1252,9 +1462,21 @@ def _fetch_url_raw(
             # (see _read_capped_body), so a slow-drip server can't stretch a
             # single resp.read past the deadline.
             declared_pdf = content_type == "application/pdf"
-            read_limit = _MAX_PDF_FETCH_BYTES + 1 if declared_pdf else max_bytes
+            declared_html = content_type in ("text/html", "application/xhtml+xml")
+            if declared_pdf:
+                read_limit = _MAX_PDF_FETCH_BYTES + 1
+            elif declared_html:
+                read_limit = _MAX_HTML_FETCH_BYTES
+            else:
+                read_limit = max_bytes
             body_error, raw_bytes = _read_capped_body(
-                resp, read_limit, timeout, deadline, decoder=decoder
+                resp,
+                read_limit,
+                timeout,
+                deadline,
+                decoder=decoder,
+                body_window=max_bytes if declared_html else None,
+                charset=resp.headers.get_content_charset() if declared_html else None,
             )
             if body_error is not None:
                 return body_error, "", ""
@@ -1465,7 +1687,7 @@ def fetch_page_text(
             if _looks_like_html_document(body):
                 from ._html_to_md import html_to_markdown
 
-                converted = html_to_markdown(body, main_content=True)
+                converted = html_to_markdown(body, main_content=True, max_span_chars=max_chars // 2)
                 readme_body = converted if converted.strip() else body
             if readme_body.strip():
                 return _truncate_page_text(
@@ -1502,9 +1724,17 @@ def fetch_page_text(
         return _truncate_page_text(body.strip(), max_chars, start)
 
     # Convert HTML to Markdown with the builtin converter (no external deps).
-    from ._html_to_md import html_to_markdown
+    from ._html_to_md import SiteLinks, html_to_markdown
 
-    return _truncate_page_text(html_to_markdown(body, main_content=True), max_chars, start)
+    site_links = SiteLinks(url)
+    text = html_to_markdown(
+        body, main_content=True, site_links=site_links, max_span_chars=max_chars // 2
+    )
+    # A page that fits keeps same-site links so the model can follow them;
+    # a truncated one drops them to spend the window on text.
+    if not start and text and len(text) <= max_chars:
+        return text
+    return _truncate_page_text(site_links.strip(text), max_chars, start)
 
 
 def _is_ddgs_servfail(exc: BaseException) -> bool:

@@ -193,3 +193,21 @@ class FakeIpTest(unittest.TestCase):
         ok, _reason, ips = _validate_and_resolve_host("198.18.0.1", 443)
         self.assertFalse(ok)
         self.assertEqual(ips, [])
+
+
+class HtmlWindowTest(unittest.TestCase):
+    def test_body_window_past_huge_head(self):
+        import io
+
+        from unsloth_mcp_search.web import _read_capped_body
+
+        head = b"<html><head><script>" + b"x" * 2_000_000 + b"</script></head>"
+        body = head + b"<body><main>real content</main>" + b"y" * 2_000_000 + b"</body></html>"
+        resp = io.BytesIO(body)
+        resp.read1 = resp.read
+        err, data = _read_capped_body(
+            resp, 8 * 1024 * 1024, 5, None, body_window=512 * 1024, charset="utf-8"
+        )
+        self.assertIsNone(err)
+        self.assertIn(b"real content", data)
+        self.assertLess(len(data), len(body))
