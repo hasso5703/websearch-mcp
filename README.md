@@ -3,26 +3,67 @@
 Stdio MCP server exposing Unsloth Studio's `web_search` tool to Claude Code (or any MCP client).
 
 Single tool, two modes:
-- `web_search({"query": "..."})` → DuckDuckGo search via `ddgs`, returns 5 snippets
-- `web_search({"url": "..."})`   → fetch URL with SSRF protection + HTML→Markdown
+- `web_search({"query": "..."})` → tiered multi-engine search via `ddgs`, returns 5 snippets
+- `web_search({"url": "..."})`   → fetch URL with SSRF protection + HTML→Markdown;
+  long pages read in 16k windows via `{"url": "...", "start": N}` (the truncation
+  notice carries the next `start`). YouTube links return captions when available.
 
 Code is vendored from [unslothai/unsloth `studio/backend/core/inference/`](https://github.com/unslothai/unsloth/blob/main/studio/backend/core/inference/tools.py): the web bits of `tools.py` (`web_search` / page fetch) plus `_html_to_md.py` verbatim. Same anti-DNS-rebinding IP pinning, non-global/SSRF address rejection, random User-Agent rotation, redirect handling, and minimal HTML→MD converter (no `html2text` dependency).
 
-Synced as of upstream commit `a8be2a8` (2026-08-14). `_html_to_md.py` is byte-identical to upstream; the web code tracks `tools.py` with only the standalone-glue changes (public function names, no sandbox/exec machinery). Checked against upstream `main` through `f2fa54f` (2026-08-24): nothing to re-port, the only web-path changes since were Studio-frontend features (model-sized page budgets, inline image search) that are out of scope here.
+Synced as of upstream commit `19607ff` (2026-12-14), covering everything
+web-relevant since `f2fa54f` (2026-08-24). `_html_to_md.py`,
+`_redaction.py` (upstream `core/research/redaction.py`) and
+`_youtube_transcript.py` (upstream `core/youtube_transcript.py`) are
+byte-identical to upstream; the web code tracks `tools.py` with only the
+standalone-glue changes (public function names, no sandbox/exec machinery,
+`UNSLOTH_MCP_DISABLE_DNS_PINNING` env name, explanatory comments kept).
+`ddgs` is pinned to upstream's `9.14.4` because the search hardening patches
+ddgs internals.
 
-Carried over from upstream in this sync:
+Carried over from upstream in this sync (2026-12):
 
-- **`UnicodeError` on resolve**: IDNA rejects a bad hostname with `UnicodeError`, not `OSError`, which escaped as an unhandled exception.
-- **Bare hostnames**: `example.com` / `example.com:8443` are fetched as `https://`, instead of being refused.
-- **Binary rejection**: known-binary MIME types and magic signatures return a placeholder rather than being decoded into replacement chars.
-- **PDF extraction**: page-delimited text, capped at 50 pages. Upstream uses Studio's RAG parser (pymupdf); this server uses `pypdf` (pure Python, text-only).
-- **Main-content extraction**: `html_to_markdown(..., main_content=True)`: `<article>`/`<main>` scoping, boilerplate stripping (skip-links, cookie/session banners), `<header>` dropped, `<aside>` kept for docs admonitions, plus the `_VOID_TAGS` fix so void elements no longer corrupt hidden-subtree bounding.
-- **GitHub repo roots**: routed to the README API, so the README is read instead of the page's UI chrome.
-- **One fetch deadline**: a single wall-clock budget covers the README attempt, the HTML fallback and every redirect hop, so a slow step cannot hand its fallback a fresh full timeout.
-- **Enterprise proxies**: set `UNSLOTH_MCP_DISABLE_DNS_PINNING=1` to send the hostname (not the pinned IP) when a proxy needs it for CONNECT/TLS interception. The opt-out only takes effect when urllib actually routes the request through a configured proxy (the proxy resolves the hostname, so nothing rebinds behind us); a direct fetch stays pinned either way. A request whose host matches `NO_PROXY` is also forced direct, since the pinned-IP request URL would never match the entry on its own.
-- **Classified search failures**: ddgs raising on an empty sweep now reads `No results found.` instead of an error; rate limiting and engine timeouts return actionable text (wait a minute, or fetch a known page directly with `{"url": "<URL>"}`).
+- **HTML→Markdown**: the converter more than doubled — MathML/TeX kept,
+  superscripts, `<noscript>` text, tabbed docs pages read in full, merged
+  table cells, intact code blocks, same-site links kept only when the page
+  fits the window (`SiteLinks`).
+- **Fetch fixes**: non-ASCII (IRI) URLs percent-encoded; unknown/invalid
+  charsets no longer raise (WHATWG label table + `<meta>`/XML sniffing);
+  GitHub `blob/` links read via `raw.githubusercontent.com`; bot-check
+  refusals (Cloudflare/DataDome/Akamai) tell the model retrying won't help.
+- **Pagination**: `start` offset reads past the first 16,000 characters of a
+  page/PDF; the truncation notice carries the next offset.
+- **Multi-address pinning**: every validated IP is pinned and walked
+  (probe pass, then budget-shared pass) instead of failing on a dead first
+  address. SSRF checks unchanged.
+- **Meta-refresh + gzip/deflate**: `<meta http-equiv="refresh">` hops
+  followed inside the hop budget with the SSRF gate re-run; compressed
+  bodies decoded with a bounded decoder, unknown codings refused.
+- **HTML body window**: declared-HTML reads run to 8 MiB, windowed to
+  512 KiB past the end of `<head>`, so docs/news text after megabytes of
+  inline JS/menus is reachable.
+- **Fake-IP DNS**: `198.18.0.0/15` answers accepted only for a public name
+  and only when a resolver probe proves fake-IP (Clash/Surge-style);
+  literals stay refused. Behind an explicit proxy the hostname is sent to
+  the proxy under a local-name guard.
+- **Credential redaction**: a query holding a key/token/password is refused
+  before it reaches the engines (or the cache); queries capped at 2,000 chars.
+- **Search**: engine tiers, independent Wikipedia API fallback (with an
+  explicit warning), Yahoo section-layout parser, HTTP/1.1 replay on
+  connection reset / DNS SERVFAIL, per-engine connect timeout, classified
+  failure messages. The tiered sweep shares one deadline capped at the
+  governor's hard budget.
+- **YouTube**: captions via the InnerTube ANDROID client (unofficial API);
+  any failure falls back to the normal fetch / title+description summary.
 
-Deliberately not carried over (Studio-only): `website_policy` allow/block domain lists and the `cancel_event` cancellation plumbing.
+Earlier syncs also carried: bare-hostname `https://` upgrade, binary
+rejection, PDF extraction (here via `pypdf`, upstream uses pymupdf),
+main-content extraction, GitHub README routing, one fetch deadline,
+enterprise-proxy pinning opt-out, classified search failures.
+
+Deliberately not carried over (Studio-only): `website_policy` allow/block
+domain lists, `cancel_event` cancellation, inline image search, model-sized
+page budgets, browser panel, multi-page batch reads, Deep Research, and
+upstream's comment condensation.
 
 ## Local hardening (not from upstream): throttle, cache, budget
 
