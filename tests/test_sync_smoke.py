@@ -175,3 +175,21 @@ class RedactionTest(unittest.TestCase):
             _sanitize_public_query("best python framework", credentials_only=True),
             "best python framework",
         )
+
+
+class FakeIpTest(unittest.TestCase):
+    def test_public_name_guards(self):
+        from unsloth_mcp_search.web import _is_public_name
+
+        self.assertTrue(_is_public_name("example.com"))
+        self.assertFalse(_is_public_name("localhost"))
+        self.assertFalse(_is_public_name("printer.local"))
+        self.assertFalse(_is_public_name("198.18.0.1"))
+        self.assertFalse(_is_public_name("intranet"))
+
+    def test_fake_ip_literal_still_refused(self):
+        from unsloth_mcp_search.web import _validate_and_resolve_host
+
+        ok, _reason, ips = _validate_and_resolve_host("198.18.0.1", 443)
+        self.assertFalse(ok)
+        self.assertEqual(ips, [])

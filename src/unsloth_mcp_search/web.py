@@ -20,6 +20,7 @@ import codecs
 import functools
 import json
 import http.client
+import ipaddress
 import logging
 import os
 import queue
@@ -784,6 +785,69 @@ def _explicit_proxy_applies(scheme: str, host: str) -> bool:
         return False
 
 
+_LOCAL_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".corp",
+    ".intranet",
+)
+
+
+def _host_problem(hostname: str) -> str | None:
+    """Why the browser must not open this host, or None. Literal and naming checks only; the
+    resolver check runs after (``_validate_and_resolve_host``)."""
+    host = hostname.strip("[]").rstrip(".").lower()
+    if not host:
+        return "the address has no host"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return None if ip.is_global else f"{host} is not a public address"
+    if host == "localhost" or "." not in host or f".{host}".endswith(_LOCAL_SUFFIXES):
+        return f"{host} is a local name"
+    return None
+
+
+# Fake-IP 198.18.0.0/15 is allowed only once the resolver probe sees it; literals stay refused.
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_FAKE_IP_PROBE_TTL = 60.0
+_fake_ip_probe: list = [None, False]  # (monotonic time checked, answer)
+
+
+def _resolver_is_fake_ip() -> bool:
+    """True if the resolver answers an unknown fake-IP name; else any domain could point there."""
+    import secrets
+    import socket
+
+    checked, answer = _fake_ip_probe
+    now = time.monotonic()
+    if checked is not None and now - checked < _FAKE_IP_PROBE_TTL:
+        return answer
+    try:
+        infos = socket.getaddrinfo(
+            f"unsloth-{secrets.token_hex(12)}.com", 443, type = socket.SOCK_STREAM
+        )
+        answer = bool(infos) and all(
+            ipaddress.ip_address(info[4][0]) in _FAKE_IP_NETWORK for info in infos
+        )
+    except (OSError, UnicodeError, ValueError):
+        answer = False
+    _fake_ip_probe[:] = [now, answer]
+    return answer
+
+
+def _is_public_name(hostname: str) -> bool:
+    """A dotted DNS name with a non-local suffix, never an address however spelled (TLDs start with a letter)."""
+    label = hostname.rstrip(".").rsplit(".", 1)[-1]
+    return ":" not in hostname and label[:1].isalpha() and _host_problem(hostname) is None
+
+
 def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, list[str]]:
     """Resolve *hostname*, reject non-public IPs, return a pinned IP string.
 
@@ -806,6 +870,10 @@ def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, lis
     resolved: list[str] = []
     for *_, sockaddr in infos:
         ip = ipaddress.ip_address(sockaddr[0])
+        if ip in _FAKE_IP_NETWORK and _is_public_name(hostname) and _resolver_is_fake_ip():
+            if sockaddr[0] not in resolved:
+                resolved.append(sockaddr[0])
+            continue
         # `not ip.is_global` is the source of truth (also rejects CGNAT and
         # benchmarking/doc ranges); the explicit predicates only label the error.
         if (
@@ -1095,10 +1163,22 @@ def _fetch_url_raw(
             ok, reason, pinned_ips = _resolve_with_budget(
                 current_host, cp.port or (443 if cp.scheme == "https" else 80), deadline
             )
-            if not ok:
+            # A fake-IP answer is only dialable through the intercepting
+            # resolver; an explicit proxy must get the hostname instead.
+            fake_ip_only = bool(pinned_ips) and all(
+                ipaddress.ip_address(ip) in _FAKE_IP_NETWORK for ip in pinned_ips
+            )
+            named = proxied and (
+                os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1" or fake_ip_only
+            )
+            if not ok and not (named and reason.startswith(_RESOLVE_FAILED)):
                 return reason, "", ""
-            named = proxied and os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1"
             if named:
+                # The proxy resolves what it gets, so a local name must not
+                # reach it.
+                local = _host_problem(current_host)
+                if local:
+                    return f"Blocked: {local}.", "", ""
                 # Enterprise proxies need the hostname in CONNECT for policy
                 # and TLS interception, and they resolve it, so nothing rebinds
                 # behind us.
