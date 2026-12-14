@@ -27,6 +27,7 @@ import ssl
 import threading
 import time
 import urllib.request
+import zlib
 
 from .governor import EMPTY, ERROR, OK, THROTTLED, governor
 
@@ -499,6 +500,60 @@ def _sniff_meta_charset(head: bytes, content_type: str) -> str | None:
     return prolog and _whatwg_codec(prolog.group(1))
 
 
+def _meta_refresh_target(body: bytes, page_url: str) -> str | None:
+    from html import unescape
+    from urllib.parse import urldefrag, urljoin, urlparse
+
+    def attr_text(value: bytes) -> str:
+        return _ATTR_CHAR_REF_RE.sub(
+            lambda ref: unescape(ref.group(0)), value.decode("utf-8", "replace")
+        )
+
+    base_url, seen_base, inert = page_url, False, None
+    for tag in _HTML_TAG_RE.finditer(body[:_META_REFRESH_SCAN_BYTES]):
+        name = (tag.group(1) or b"").lower()
+        if inert is not None:
+            end = tag.group(0)[: len(inert) + 3].lower()
+            if inert != b"plaintext" and end[:-1] == b"</" + inert and end[-1:] in b"\t\n\f\r />":
+                inert = None
+        elif name in _META_REFRESH_INERT_TAGS:
+            inert = name
+        elif name in (b"base", b"meta"):
+            attrs = {}
+            for attr, *values in _META_ATTR_RE.findall(tag.group(2)):
+                attrs.setdefault(attr.lower(), b"".join(values))
+            if name == b"base":
+                # Only the first <base href> counts, and only for a refresh that comes after it.
+                if b"href" in attrs and not seen_base:
+                    seen_base = True
+                    try:
+                        href = urljoin(page_url, attr_text(attrs[b"href"]).strip())
+                        if urlparse(href).scheme in ("http", "https"):
+                            base_url = href
+                    except ValueError:
+                        pass
+                continue
+            if attrs.get(b"http-equiv", b"").strip().lower() != b"refresh":
+                continue
+            match = _META_REFRESH_CONTENT_RE.match(attr_text(attrs.get(b"content", b"")))
+            if match is None:
+                continue
+            location = (match.group(2) or "").strip()
+            if location[:1] in ("'", '"'):
+                location = location[1:].split(location[0], 1)[0].strip()
+            if not location or int(match.group(1) or 0) > _META_REFRESH_MAX_DELAY:
+                return None
+            try:
+                target = urljoin(base_url, location)
+                scheme = urlparse(target).scheme
+            except ValueError:
+                return None
+            if scheme not in ("http", "https") or urldefrag(target)[0] == urldefrag(page_url)[0]:
+                return None
+            return target
+    return None
+
+
 def _extract_pdf_text(data: bytes, max_chars: int = _MAX_PAGE_CHARS) -> str:
     """Extract page-delimited text from PDF bytes.
 
@@ -794,19 +849,99 @@ def _resolve_with_budget(hostname: str, port: int, deadline: float | None):
             continue
 
 
-def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None):
-    """Read up to ``max_bytes``, enforcing the overall budget between chunks.
+# What _ContentDecoder undoes, and what the fetcher's Accept-Encoding names: with none, any coding is
+# acceptable (RFC 9110 12.5.3), brotli and zstd included.
+_DECODED_CODINGS = ("gzip", "x-gzip", "deflate")
+
+
+class _ContentDecoder:
+    """Undoes a gzip or deflate Content-Encoding as the body is read. Servers send one unasked (python.org
+    does even for ``Accept-Encoding: identity``). Output is bounded per read and input by ``wire_limit``,
+    so a small compressed body can't expand past the caller's budget."""
+
+    def __init__(self, coding):
+        self.gzip = coding != "deflate"
+        self.inflater = None
+        # Before the first byte, or between gzip members: an end of input here is a complete body.
+        self.at_boundary = True
+        self.members = 0
+        self.unread = b""
+        self.wire = 0
+        self.wire_limit = 0
+        self.finished = False
+
+    def read(self, read_wire, size):
+        """At most ``size`` decoded bytes. ``b""`` before ``finished`` means only input was consumed: call again."""
+        if self.finished:
+            return b""
+        data, self.unread = self.unread, b""
+        draining = False
+        if len(data) < 2 and (self.inflater is None or not data):
+            more = read_wire(65536)
+            self.wire += len(more)
+            if self.wire > self.wire_limit:
+                raise ValueError("compressed response exceeds the byte limit")
+            if not more:
+                # An empty coded body (a 204, or Content-Length: 0) has nothing to decode; after a member, a
+                # stray byte is padding.
+                if self.at_boundary and (not data or self.members):
+                    self.finished = True
+                    return b""
+                if self.inflater is None:
+                    raise ValueError("truncated compressed response")
+                # zlib can hold output back past a full buffer with all the input consumed (raw deflate).
+                draining = True
+            data += more
+            if self.inflater is None and len(data) < 2:
+                self.unread = data
+                return b""
+        if self.inflater is None:
+            if self.gzip:
+                if self.members and not data.startswith(b"\x1f\x8b"):
+                    # Bytes after the last member are padding, which browsers ignore too.
+                    self.finished = True
+                    return b""
+                # Concatenated gzip members are one body (RFC 1952 2.2).
+                self.inflater = zlib.decompressobj(31)
+            else:
+                # "deflate" is meant to be zlib-wrapped (RFC 9110 8.4.1.2); some servers send it raw.
+                wrapped = data[0] & 0x0F == 8 and (data[0] << 8 | data[1]) % 31 == 0
+                self.inflater = zlib.decompressobj(15 if wrapped else -15)
+            self.at_boundary = False
+        out = self.inflater.decompress(data, size)
+        if draining and not out and not self.inflater.eof:
+            raise ValueError("truncated compressed response")
+        if not self.inflater.eof:
+            self.unread = self.inflater.unconsumed_tail
+        elif self.gzip:
+            self.members += 1
+            self.unread = self.inflater.unused_data
+            self.inflater = None
+            self.at_boundary = True
+        else:
+            self.finished = True
+        return out
+
+
+def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None, decoder=None):
+    """Read up to ``max_bytes`` (decoded, with a ``decoder``), enforcing the
+    overall budget between chunks.
 
     A single ``resp.read(max_bytes)`` can block for the whole transfer if the
     server dribbles bytes just inside each socket-inactivity timeout, so the body
     is read in chunks with the budget re-checked (and the socket timeout
-    re-tightened toward the deadline) each round. The joined bytes are identical
-    to one capped read. Returns ``(error_or_None, body_bytes)``.
+    re-tightened toward the deadline) each round. Returns ``(error, body)``.
     """
-    # Best-effort handle on the underlying socket so its timeout tightens as the
-    # deadline nears; absent on test doubles, where the between-chunk budget
-    # check still bounds the read.
-    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    # HTTPError exposes the socket for deadline updates; chunk checks bound
+    # test doubles without one.
+    fp = getattr(resp, "fp", None)
+    sock = getattr(getattr(getattr(fp, "fp", fp), "raw", None), "_sock", None)
+    # read1 avoids buffered read(n) waiting for n bytes past the budget.
+    read = getattr(resp, "read1", None) or resp.read
+    if decoder is not None:
+        read_wire = read
+        decoder.wire_limit = decoder.wire + max_bytes + 65536
+        read = lambda size: decoder.read(read_wire, size)  # noqa: E731
     chunks = []
     remaining = max_bytes
     while remaining > 0:
@@ -822,8 +957,18 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None):
                 sock.settimeout(_fetch_hop_timeout(timeout, deadline))
             except Exception:
                 pass
-        chunk = resp.read(min(65536, remaining))
+        try:
+            chunk = read(min(65536, remaining))
+        except Exception as exc:
+            if decoder is None or not isinstance(exc, (ValueError, zlib.error)):
+                raise
+            if decoder.wire > decoder.wire_limit:
+                return f"(compressed content exceeds the {decoder.wire_limit} byte limit)", b""
+            return f"Failed to decode the compressed response: {exc}", b""
         if not chunk:
+            # Checks the budget between compressed chunks that decode to nothing yet.
+            if decoder is not None and not decoder.finished:
+                continue
             break
         chunks.append(chunk)
         remaining -= len(chunk)
@@ -835,7 +980,6 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None):
             pass
         return budget_error, b""
     return None, b"".join(chunks)
-
 
 
 def _pinned_netloc(ip: str, port: int | None) -> str:
@@ -952,6 +1096,7 @@ def _fetch_url_raw(
             headers = {
                 "User-Agent": ua,
                 "Host": validated_netloc,
+                "Accept-Encoding": "gzip, deflate",
             }
             if extra_headers:
                 headers.update(extra_headers)
@@ -977,6 +1122,15 @@ def _fetch_url_raw(
                 current_host = redirect_host
                 continue
 
+            coding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+            if coding not in ("", "identity", *_DECODED_CODINGS):
+                return (
+                    f"Failed to fetch URL: unsupported Content-Encoding {coding[:40]!r}.",
+                    "",
+                    "",
+                )
+            decoder = _ContentDecoder(coding) if coding in _DECODED_CODINGS else None
+
             # get_content_type() defaults to "text/plain" when the header is
             # absent (RFC 2045); report "" instead so callers can tell a missing
             # header apart from a server that really declared text/plain.
@@ -990,24 +1144,35 @@ def _fetch_url_raw(
             # single resp.read past the deadline.
             declared_pdf = content_type == "application/pdf"
             read_limit = _MAX_PDF_FETCH_BYTES + 1 if declared_pdf else max_bytes
-            body_error, raw_bytes = _read_capped_body(resp, read_limit, timeout, deadline)
+            body_error, raw_bytes = _read_capped_body(
+                resp, read_limit, timeout, deadline, decoder=decoder
+            )
             if body_error is not None:
                 return body_error, "", ""
 
             # A missing or wrong PDF MIME type is common: once the initial
             # text-sized read identifies PDF magic, finish the bounded download
             # to reach the EOF xref.
-            if not declared_pdf and len(raw_bytes) == max_bytes and _has_pdf_magic(raw_bytes):
+            if not declared_pdf and _has_pdf_magic(raw_bytes):
                 tail_error, tail = _read_capped_body(
                     resp,
-                    _MAX_PDF_FETCH_BYTES - max_bytes + 1,
+                    _MAX_PDF_FETCH_BYTES - len(raw_bytes) + 1,
                     timeout,
                     deadline,
+                    decoder=decoder,
                 )
                 if tail_error is not None:
                     return tail_error, "", ""
                 raw_bytes += tail
-            break
+            refresh_url = content_type == "text/html" and _meta_refresh_target(
+                raw_bytes, current_url
+            )
+            if not refresh_url:
+                break
+            current_url = refresh_url
+            allowed, gate_reason, current_host = _check_url_access(current_url)
+            if not allowed:
+                return gate_reason, "", ""
         else:
             return "Failed to fetch URL: too many redirects.", "", ""
 

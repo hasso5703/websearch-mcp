@@ -119,3 +119,37 @@ class MultiAddressTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(ips, [])
         self.assertIn("non-public", reason)
+
+
+class MetaRefreshGzipTest(unittest.TestCase):
+    def test_meta_refresh_target(self):
+        from unsloth_mcp_search.web import _meta_refresh_target
+
+        body = b'<html><head><meta http-equiv="refresh" content="0; url=/next"></head>'
+        self.assertEqual(
+            _meta_refresh_target(body, "https://example.com/old"),
+            "https://example.com/next",
+        )
+        slow = b'<meta http-equiv="refresh" content="30; url=/next">'
+        self.assertIsNone(_meta_refresh_target(slow, "https://example.com/old"))
+        inert = b"<script><meta http-equiv='refresh' content='0;url=/x'></script>"
+        self.assertIsNone(_meta_refresh_target(inert, "https://example.com/old"))
+
+    def test_content_decoder_gzip_and_deflate(self):
+        import gzip
+        import io
+        import zlib
+
+        from unsloth_mcp_search.web import _ContentDecoder, _read_capped_body
+
+        for coding, payload in (
+            ("gzip", gzip.compress(b"hello gzip")),
+            ("deflate", zlib.compress(b"hello deflate")),
+        ):
+            resp = io.BytesIO(payload)
+            resp.read1 = resp.read
+            err, body = _read_capped_body(
+                resp, 1024, 5, None, decoder=_ContentDecoder(coding)
+            )
+            self.assertIsNone(err)
+            self.assertTrue(body.startswith(b"hello"))
