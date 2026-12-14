@@ -211,3 +211,27 @@ class HtmlWindowTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertIn(b"real content", data)
         self.assertLess(len(data), len(body))
+
+
+class YoutubeTest(unittest.TestCase):
+    def test_extract_video_id(self):
+        from unsloth_mcp_search._youtube_transcript import extract_video_id
+
+        self.assertEqual(
+            extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "dQw4w9WgXcQ",
+        )
+        self.assertEqual(extract_video_id("https://youtu.be/dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertIsNone(extract_video_id("https://example.com/watch?v=dQw4w9WgXcQ"))
+        self.assertIsNone(extract_video_id("https://www.youtube.com/watch?v=short"))
+
+    def test_page_summary_fallback(self):
+        from unsloth_mcp_search.web import _youtube_page_summary
+
+        html = (
+            "<html><head><title>Some Talk - YouTube</title>"
+            "<meta name='description' content='A talk about things.'></head></html>"
+        )
+        out = _youtube_page_summary("https://www.youtube.com/watch?v=dQw4w9WgXcQ", html)
+        self.assertIn("Title: Some Talk", out)
+        self.assertIn("A talk about things.", out)
