@@ -36,3 +36,43 @@ class HtmlToMdSyncTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FetchFixesTest(unittest.TestCase):
+    def test_github_blob_to_raw(self):
+        from unsloth_mcp_search.web import _github_blob_raw_url
+
+        self.assertEqual(
+            _github_blob_raw_url("https://github.com/o/r/blob/main/src/x.py"),
+            "https://raw.githubusercontent.com/o/r/main/src/x.py",
+        )
+        self.assertIsNone(_github_blob_raw_url("https://github.com/o/r"))
+        self.assertIsNone(_github_blob_raw_url("https://example.com/o/r/blob/main/x"))
+
+    def test_meta_charset_sniffing(self):
+        from unsloth_mcp_search.web import _sniff_meta_charset
+
+        self.assertEqual(
+            _sniff_meta_charset(b"<meta charset='windows-1252'>", "text/html"), "cp1252"
+        )
+        self.assertEqual(
+            _sniff_meta_charset(
+                b'<?xml version="1.0" encoding="iso-8859-1"?>', "application/xml"
+            ),
+            "cp1252",
+        )
+        self.assertIsNone(_sniff_meta_charset(b"<p>hi</p>", "text/html"))
+
+    def test_bot_check_detection(self):
+        from unsloth_mcp_search.web import _is_bot_check
+
+        class Headers(dict):
+            def get(self, key, default=None):
+                return super().get(key.lower(), default)
+
+        self.assertTrue(_is_bot_check(403, Headers({"server": "cloudflare"})))
+        self.assertFalse(
+            _is_bot_check(403, Headers({"server": "cloudflare", "cf-cache-status": "HIT"}))
+        )
+        self.assertTrue(_is_bot_check(429, Headers({"cf-mitigated": "challenge"})))
+        self.assertFalse(_is_bot_check(404, Headers({"server": "nginx"})))

@@ -36,6 +36,10 @@ _MAX_PAGE_CHARS = 16000  # cap fetched page text (after HTML-to-MD conversion)
 # Raw download cap > _MAX_PAGE_CHARS since SSR pages embed large <head> sections
 # stripped during conversion; 512 KB still reaches article content.
 _MAX_FETCH_BYTES = 512 * 1024
+# Keep % safe to avoid encoding existing escapes as %25 (IRI quoting).
+_IRI_PATH_SAFE = "/%:@!$&'()*+,;="
+_IRI_QUERY_SAFE = "/%:@!$&'()*+,;=?"
+
 # PDF cross-reference data lives at EOF, so extraction needs the whole body.
 _MAX_PDF_FETCH_BYTES = 10 * 1024 * 1024
 _MAX_WEB_PDF_PAGES = 50
@@ -196,6 +200,116 @@ class _SNIHTTPSHandler(urllib.request.HTTPSHandler):
         return _PinnedHTTPSConnection(host, sni_hostname=self._sni_hostname, **kwargs)
 
 
+_META_CHARSET_SCAN_BYTES = 2048
+_META_REFRESH_SCAN_BYTES = 4096
+_META_REFRESH_MAX_DELAY = 5
+_META_REFRESH_CONTENT_RE = re.compile(
+    r"\s*(\d+|(?=\.))(?:\.[\d.]*)?(?:(?=[\s;,])\s*[;,]?\s*(?:url\s*=\s*)?(.*))?\Z",
+    re.ASCII | re.IGNORECASE | re.DOTALL,
+)
+# Browsers leave an unterminated named reference in an attribute alone, so "&section=" stays literal instead of "§ion=".
+_ATTR_CHAR_REF_RE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# <plaintext> has no end tag: everything after it is text.
+_META_REFRESH_INERT_TAGS = frozenset(
+    (
+        b"iframe",
+        b"noembed",
+        b"noframes",
+        b"noscript",
+        b"plaintext",
+        b"script",
+        b"style",
+        b"template",
+        b"textarea",
+        b"title",
+        b"xmp",
+    )
+)
+# Comments and whole tags, so markup inside is never read as <meta>.
+_HTML_TAG_RE = re.compile(
+    rb"<!--.*?(?:-->|\Z)|<([a-z][^\s/>]*)((?:[\s/](?:[^>\"']|\"[^\"]*\"|'[^']*')*)?)>|<[!/?][^>]*>|<[a-z!/?].*",
+    re.IGNORECASE | re.DOTALL,
+)
+_META_ATTR_RE = re.compile(rb"([^\s\"'/=>]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]*)))?")
+_META_CONTENT_CHARSET_RE = re.compile(rb"charset\s*=\s*[\"']?\s*([^\s\"';]+)", re.IGNORECASE)
+_XML_ENCODING_RE = re.compile(rb"\s*<\?xml\b[^>]*?encoding\s*=\s*[\"']([\w.:-]+)", re.IGNORECASE)
+# UTF-16 or x-user-defined meta declarations mean UTF-8 or windows-1252 to browsers.
+_WHATWG_CHARSET_LABELS = {
+    "utf-8": (
+        "unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf-8 utf8 x-unicode20utf8 unicodefffe "
+        "utf-16be csunicode iso-10646-ucs-2 ucs-2 unicode unicodefeff utf-16 utf-16le"
+    ),
+    "cp866": "866 cp866 csibm866 ibm866",
+    "iso8859-2": (
+        "csisolatin2 iso-8859-2 iso-ir-101 iso8859-2 iso88592 iso_8859-2 iso_8859-2:1987 l2 "
+        "latin2"
+    ),
+    "iso8859-3": (
+        "csisolatin3 iso-8859-3 iso-ir-109 iso8859-3 iso88593 iso_8859-3 iso_8859-3:1988 l3 "
+        "latin3"
+    ),
+    "iso8859-4": (
+        "csisolatin4 iso-8859-4 iso-ir-110 iso8859-4 iso88594 iso_8859-4 iso_8859-4:1988 l4 "
+        "latin4"
+    ),
+    "iso8859-5": (
+        "csisolatincyrillic cyrillic iso-8859-5 iso-ir-144 iso8859-5 iso88595 iso_8859-5 "
+        "iso_8859-5:1988"
+    ),
+    "iso8859-6": (
+        "arabic asmo-708 csiso88596e csiso88596i csisolatinarabic ecma-114 iso-8859-6 "
+        "iso-8859-6-e iso-8859-6-i iso-ir-127 iso8859-6 iso88596 iso_8859-6 iso_8859-6:1987"
+    ),
+    "iso8859-7": (
+        "csisolatingreek ecma-118 elot_928 greek greek8 iso-8859-7 iso-ir-126 iso8859-7 iso88597 "
+        "iso_8859-7 iso_8859-7:1987 sun_eu_greek"
+    ),
+    "iso8859-8": (
+        "csiso88598e csisolatinhebrew hebrew iso-8859-8 iso-8859-8-e iso-ir-138 iso8859-8 "
+        "iso88598 iso_8859-8 iso_8859-8:1988 visual csiso88598i iso-8859-8-i logical"
+    ),
+    "iso8859-10": "csisolatin6 iso-8859-10 iso-ir-157 iso8859-10 iso885910 l6 latin6",
+    "iso8859-13": "iso-8859-13 iso8859-13 iso885913",
+    "iso8859-14": "iso-8859-14 iso8859-14 iso885914",
+    "iso8859-15": "csisolatin9 iso-8859-15 iso8859-15 iso885915 iso_8859-15 l9",
+    "iso8859-16": "iso-8859-16",
+    "koi8-r": "cskoi8r koi koi8 koi8-r koi8_r",
+    "koi8-u": "koi8-ru koi8-u",
+    "mac-roman": "csmacintosh mac macintosh x-mac-roman",
+    "cp874": "dos-874 iso-8859-11 iso8859-11 iso885911 tis-620 windows-874",
+    "cp1250": "cp1250 windows-1250 x-cp1250",
+    "cp1251": "cp1251 windows-1251 x-cp1251",
+    "cp1252": (
+        "ansi_x3.4-1968 ascii cp1252 cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 "
+        "iso88591 iso_8859-1 iso_8859-1:1987 l1 latin1 us-ascii windows-1252 x-cp1252 "
+        "x-user-defined"
+    ),
+    "cp1253": "cp1253 windows-1253 x-cp1253",
+    "cp1254": (
+        "cp1254 csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso88599 iso_8859-9 iso_8859-9:1989 "
+        "l5 latin5 windows-1254 x-cp1254"
+    ),
+    "cp1255": "cp1255 windows-1255 x-cp1255",
+    "cp1256": "cp1256 windows-1256 x-cp1256",
+    "cp1257": "cp1257 windows-1257 x-cp1257",
+    "cp1258": "cp1258 windows-1258 x-cp1258",
+    "mac-cyrillic": "x-mac-cyrillic x-mac-ukrainian",
+    "gb18030": (
+        "chinese csgb2312 csiso58gb231280 gb2312 gb_2312 gb_2312-80 gbk iso-ir-58 x-gbk gb18030"
+    ),
+    "big5hkscs": "big5 big5-hkscs cn-big5 csbig5 x-x-big5",
+    "euc_jp": "cseucpkdfmtjapanese euc-jp x-euc-jp",
+    "iso2022_jp": "csiso2022jp iso-2022-jp",
+    "cp932": "csshiftjis ms932 ms_kanji shift-jis shift_jis sjis windows-31j x-sjis",
+    "cp949": (
+        "cseuckr csksc56011987 euc-kr iso-ir-149 korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 "
+        "ksc_5601 windows-949"
+    ),
+}
+_WHATWG_CHARSET_CODECS = {
+    label: codec for codec, labels in _WHATWG_CHARSET_LABELS.items() for label in labels.split()
+}
+
 def _looks_binary(text: str) -> bool:
     """Whether control or undecodable characters exceed the binary threshold."""
     return len(_BINARY_CHAR_RE.findall(text)) > max(
@@ -227,6 +341,38 @@ def _has_single_byte_text_evidence(data: bytes) -> bool:
         return True
     ascii_text_bytes = sum(byte in _ASCII_TEXT_BYTES for byte in data)
     return ascii_text_bytes / len(data) >= _MIN_SINGLE_BYTE_ASCII_RATIO
+
+
+def _whatwg_codec(label: bytes) -> str | None:
+    return _WHATWG_CHARSET_CODECS.get(label.strip(b"\t\n\f\r ").decode("latin-1").lower())
+
+
+def _sniff_meta_charset(head: bytes, content_type: str) -> str | None:
+    # Browsers prescan meta only in HTML and read only the prolog in XML; a headerless body is XML if it opens with a prolog, HTML if it looks like HTML.
+    prolog = _XML_ENCODING_RE.match(head)
+    if content_type:
+        is_html = content_type == "text/html"
+        is_xml = content_type in ("text/xml", "application/xml") or content_type.endswith("+xml")
+    else:
+        is_xml = prolog is not None
+        is_html = not is_xml and _looks_like_html(head.decode("latin-1"))
+    if is_html:
+        for tag in _HTML_TAG_RE.finditer(head):
+            if (tag.group(1) or b"").lower() != b"meta":
+                continue
+            attrs = {}
+            for name, *values in _META_ATTR_RE.findall(tag.group(2)):
+                attrs.setdefault(name.lower(), b"".join(values))
+            label = attrs.get(b"charset")
+            if label is None and attrs.get(b"http-equiv", b"").strip().lower() == b"content-type":
+                match = _META_CONTENT_CHARSET_RE.search(attrs.get(b"content", b""))
+                label = match and match.group(1)
+            codec = label and _whatwg_codec(label)
+            if codec:
+                return codec
+    elif not is_xml:
+        return None
+    return prolog and _whatwg_codec(prolog.group(1))
 
 
 def _extract_pdf_text(data: bytes) -> str:
@@ -319,6 +465,21 @@ def _github_repo_readme_api_url(url: str) -> str | None:
     if not (_GITHUB_NAME_RE.match(owner) and _GITHUB_NAME_RE.match(repo)):
         return None
     return f"https://api.github.com/repos/{owner}/{repo}/readme"
+
+
+def _github_blob_raw_url(url: str) -> str | None:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    if (parsed.hostname or "").lower() not in ("github.com", "www.github.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 5 or parts[2] != "blob":
+        return None
+    owner, repo = parts[:2]
+    if not (_GITHUB_NAME_RE.match(owner) and _GITHUB_NAME_RE.match(repo)):
+        return None
+    return f"https://raw.githubusercontent.com/{owner}/{repo}/" + "/".join(parts[3:])
 
 
 def _normalize_url_scheme(url: str) -> str:
@@ -551,11 +712,29 @@ def _read_capped_body(resp, max_bytes: int, timeout, deadline: float | None):
     return None, b"".join(chunks)
 
 
+def _is_bot_check(status: int, headers) -> bool:
+    """Whether a refusal came from a bot check (Cloudflare, DataDome, Akamai), not the site."""
+    if headers is None:
+        return False
+    if (headers.get("cf-mitigated") or "").lower() == "challenge":
+        return True
+    if headers.get("x-datadome") or headers.get("x-dd-b"):
+        return True
+    # Rate limits and outages behind these CDNs carry the same Server header.
+    server = (headers.get("Server") or "").lower()
+    if status != 403:
+        return False
+    # Cloudflare names itself on every response it proxies; its own blocks skip the cache and send no CF-Cache-Status.
+    if "cloudflare" in server:
+        return headers.get("cf-cache-status") is None
+    return "akamaighost" in server
+
 def _fetch_url_raw(
     url: str,
     timeout: int = 30,
     extra_headers: dict | None = None,
     deadline: float | None = None,
+    meta_out: dict | None = None,
 ) -> tuple[str | None, str, str]:
     """Fetch a URL with SSRF protection; return ``(error, body_text, content_type)``.
 
@@ -587,7 +766,7 @@ def _fetch_url_raw(
 
     try:
         from urllib.error import HTTPError as _HTTPError
-        from urllib.parse import urljoin, urlunparse
+        from urllib.parse import quote, urljoin, urlunparse
 
         max_bytes = _MAX_FETCH_BYTES
         current_url = url
@@ -599,6 +778,12 @@ def _fetch_url_raw(
             if budget_error is not None:
                 return budget_error, "", ""
             cp = urlparse(current_url)
+            # http.client rejects a non-ASCII selector outright.
+            cp = cp._replace(
+                path=quote(cp.path, safe=_IRI_PATH_SAFE),
+                params=quote(cp.params, safe=_IRI_PATH_SAFE),
+                query=quote(cp.query, safe=_IRI_QUERY_SAFE),
+            )
             # Bracket IPv6 so the netloc stays a valid URL.
             validated_netloc = f"[{current_host}]" if ":" in current_host else current_host
             if cp.port:
@@ -638,6 +823,8 @@ def _fetch_url_raw(
                 resp = opener.open(req, timeout=_fetch_hop_timeout(timeout, deadline))
             except _HTTPError as e:
                 if e.code not in (301, 302, 303, 307, 308):
+                    if meta_out is not None:
+                        meta_out["bot_check"] = _is_bot_check(e.code, e.headers)
                     return f"Failed to fetch URL: HTTP {e.code} {getattr(e, 'reason', '')}", "", ""
                 location = e.headers.get("Location")
                 if not location:
@@ -737,12 +924,30 @@ def _fetch_url_raw(
             )
 
         declared = resp.headers.get_content_charset()
-        declared_codec = codecs.lookup(declared).name if declared else None
+        declared_codec = None
+        try:
+            if declared:
+                declared_codec = codecs.lookup(declared).name
+        except (LookupError, ValueError):
+            # ValueError, not only LookupError: a NUL inside the label.
+            declared = None
         bom_codec = next(
             (codec for bom, codec in _UNICODE_BOM_CODECS if raw_bytes.startswith(bom)),
             None,
         )
-        raw_html = raw_bytes.decode(declared or bom_codec or "utf-8", errors="replace")
+        fallback_codec = (
+            bom_codec
+            or _sniff_meta_charset(raw_bytes[:_META_CHARSET_SCAN_BYTES], content_type)
+            or "utf-8"
+        )
+        try:
+            raw_html = raw_bytes.decode(declared or fallback_codec, errors="replace")
+        except (LookupError, ValueError):
+            # Decode fails for base64, hex, zlib (not text codecs), undefined,
+            # and idna with errors=replace.
+            declared = None
+            declared_codec = None
+            raw_html = raw_bytes.decode(fallback_codec, errors="replace")
 
         # Catch mislabeled or unlabeled binary, including valid UTF-8 controls.
         if _looks_binary(raw_html):
@@ -848,8 +1053,22 @@ def fetch_page_text(url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 3
                     max_chars,
                 )
 
-    err, body, content_type = _fetch_url_raw(url, timeout=timeout, deadline=deadline)
+    raw_file_url = _github_blob_raw_url(url)
+    if raw_file_url:
+        err, body, _ctype = _fetch_url_raw(raw_file_url, timeout=timeout, deadline=deadline)
+        if err is None and body.strip():
+            return _truncate_page_text(body.strip(), max_chars)
+
+    meta: dict = {}
+    err, body, content_type = _fetch_url_raw(
+        url, timeout=timeout, deadline=deadline, meta_out=meta
+    )
     if err is not None:
+        if meta.get("bot_check"):
+            return (
+                f"{err.rstrip()}. The site's bot protection blocked this automated "
+                "request; fetching this site again will not help, so use another source."
+            )
         return err
 
     # Trust a declared HTML type, and otherwise sniff the body: servers with a
