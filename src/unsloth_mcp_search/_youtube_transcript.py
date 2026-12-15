@@ -91,7 +91,9 @@ async def fetch_transcript(video_id: str, languages: Sequence[str] = ()) -> Tran
     if not _VIDEO_ID_RE.fullmatch(video_id):
         raise TranscriptUnavailable("That is not a YouTube video link.")
 
-    async with httpx.AsyncClient(timeout = _TIMEOUT, follow_redirects = True) as client:
+    # Redirects are followed by hand (captions) or not at all (player):
+    # a redirect must never leave the YouTube hosts for a private address.
+    async with httpx.AsyncClient(timeout = _TIMEOUT, follow_redirects = False) as client:
         player = await _fetch_player(client, video_id)
         status = (player.get("playabilityStatus") or {}).get("status")
         if status not in (None, "OK"):
@@ -208,7 +210,13 @@ def _default_track_index(tracks: list[dict[str, Any]], tracklist: dict[str, Any]
 
 def _validated_caption_url(url: str) -> SplitResult:
     parsed = urlsplit(url)
-    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _CAPTION_HOSTS:
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").lower() not in _CAPTION_HOSTS
+        or parsed.port not in (None, 443)
+        or parsed.username
+        or parsed.password
+    ):
         raise TranscriptUnavailable("YouTube returned a caption URL from an unexpected host.")
     return parsed
 

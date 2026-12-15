@@ -620,7 +620,7 @@ def _extract_pdf_text(data: bytes, max_chars: int = _MAX_PAGE_CHARS) -> str:
             continue
         section = f"## Page {number}\n\n{page_text}"
         piece = ("\n\n" if parts else "") + section
-        remaining = _MAX_PAGE_CHARS - length
+        remaining = max_chars - length
         if len(piece) > remaining:
             parts.append(piece[:remaining])
             text_limited = True
@@ -675,6 +675,8 @@ def _github_repo_readme_api_url(url: str) -> str | None:
     if len(parts) != 2:
         return None
     owner, repo = parts
+    if owner in (".", "..") or repo in (".", ".."):
+        return None
     if owner.lower() in _GITHUB_NON_OWNER_SEGMENTS:
         return None
     if repo.endswith(".git"):
@@ -694,6 +696,8 @@ def _github_blob_raw_url(url: str) -> str | None:
     if len(parts) < 5 or parts[2] != "blob":
         return None
     owner, repo = parts[:2]
+    if owner in (".", "..") or repo in (".", "..") or ".." in parts[3:]:
+        return None
     if not (_GITHUB_NAME_RE.match(owner) and _GITHUB_NAME_RE.match(repo)):
         return None
     return f"https://raw.githubusercontent.com/{owner}/{repo}/" + "/".join(parts[3:])
@@ -816,7 +820,8 @@ def _host_problem(hostname: str) -> str | None:
     except ValueError:
         ip = None
     if ip is not None:
-        return None if ip.is_global else f"{host} is not a public address"
+        public = ip.is_global and not (ip.is_private or ip.is_reserved or ip.is_multicast)
+        return None if public else f"{host} is not a public address"
     if host == "localhost" or "." not in host or f".{host}".endswith(_LOCAL_SUFFIXES):
         return f"{host} is a local name"
     return None
@@ -940,7 +945,10 @@ async def _daemon_getaddrinfo(
 
 
 def _youtube_transcript_text(url: str, deadline) -> str | None:
-    from ._youtube_transcript import extract_video_id, fetch_transcript, watch_url
+    try:
+        from ._youtube_transcript import extract_video_id, fetch_transcript, watch_url
+    except Exception:
+        return None
 
     video_id = extract_video_id(url)
     if video_id is None:
@@ -1021,7 +1029,10 @@ class _PageSummaryParser(HTMLParser):
 
 
 def _youtube_page_summary(url: str, html: str) -> str:
-    from ._youtube_transcript import extract_video_id
+    try:
+        from ._youtube_transcript import extract_video_id
+    except Exception:
+        return ""
 
     if extract_video_id(url) is None:
         return ""
@@ -1356,6 +1367,7 @@ def _read_capped_body(
     window_end = None
     fallback_end = None
     body_locator = _HTMLBodyLocator(charset) if body_window is not None else None
+    empty_reads = 0
     while remaining > 0:
         budget_error = _fetch_budget_exceeded(deadline)
         if budget_error is not None:
@@ -1384,9 +1396,13 @@ def _read_capped_body(
                 return f"(compressed content exceeds the {decoder.wire_limit} byte limit)", b""
             return f"Failed to decode the compressed response: {exc}", b""
         if not chunk:
-            # Checks the budget between compressed chunks that decode to nothing yet.
+            # Checks the budget between compressed chunks that decode to
+            # nothing yet; bounded so a stuck decoder cannot spin forever.
             if decoder is not None and not decoder.finished:
-                continue
+                empty_reads += 1
+                if empty_reads <= 1000:
+                    continue
+                return "Failed to decode the compressed response: no progress", b""
             break
         chunks.append(chunk)
         remaining -= len(chunk)
@@ -1515,14 +1531,27 @@ def _fetch_url_raw(
             ok, reason, pinned_ips = _resolve_with_budget(
                 current_host, cp.port or (443 if cp.scheme == "https" else 80), deadline
             )
-            # A fake-IP answer is only dialable through the intercepting
-            # resolver; an explicit proxy must get the hostname instead.
-            fake_ip_only = bool(pinned_ips) and all(
-                ipaddress.ip_address(ip) in _FAKE_IP_NETWORK for ip in pinned_ips
-            )
-            named = proxied and (
-                os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1" or fake_ip_only
-            )
+            named = proxied and os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1"
+            if proxied and not named:
+                # Never hand a fake-IP address to an explicit proxy (it would
+                # dial it in its own network), and never send the hostname
+                # without the explicit opt-out (the proxy would resolve it
+                # unchecked). Mixed answers keep their public addresses.
+                public_ips = [
+                    ip
+                    for ip in pinned_ips
+                    if ipaddress.ip_address(ip) not in _FAKE_IP_NETWORK
+                ]
+                if pinned_ips and not public_ips:
+                    return (
+                        "Blocked: this host resolves to a fake-IP address and a "
+                        "proxy is configured; set "
+                        f"{_DISABLE_DNS_PINNING_ENV}=1 to let the proxy resolve "
+                        "the hostname, or fetch without the proxy.",
+                        "",
+                        "",
+                    )
+                pinned_ips = public_ips
             if not ok and not (named and reason.startswith(_RESOLVE_FAILED)):
                 return reason, "", ""
             if named:
@@ -1840,7 +1869,10 @@ def fetch_page_text(
 
     # A YouTube link returns its captions; any failure falls through to the
     # normal page fetch (and its title/description summary) below.
-    transcript = _youtube_transcript_text(url, deadline)
+    try:
+        transcript = _youtube_transcript_text(url, deadline)
+    except Exception:
+        transcript = None
     if transcript:
         return _truncate_page_text(transcript, max_chars, start)
 
@@ -1875,11 +1907,18 @@ def fetch_page_text(
     from ._html_to_md import SiteLinks, html_to_markdown
 
     site_links = SiteLinks(url)
-    text = html_to_markdown(
-        body, main_content=True, site_links=site_links, max_span_chars=max_chars // 2
-    )
+    try:
+        text = html_to_markdown(
+            body, main_content=True, site_links=site_links, max_span_chars=max_chars // 2
+        )
+    except Exception:
+        logger.debug("html_to_markdown failed", exc_info=True)
+        text = body
     if not text.strip():
-        summary = _youtube_page_summary(url, body)
+        try:
+            summary = _youtube_page_summary(url, body)
+        except Exception:
+            summary = ""
         if summary:
             return _truncate_page_text(summary, max_chars, start)
     # A page that fits keeps same-site links so the model can follow them;
@@ -2370,7 +2409,9 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
         "To get the full page content, call web_search with "
         'the url parameter (e.g. {"url": "<URL>"}).'
     )
-    return OK, text
+    # Wikipedia-only fallback is degraded: served, but not cached as a
+    # full success (governor only caches OK).
+    return ("degraded" if wikipedia_fallback else OK), text
 
 
 def web_search(
@@ -2392,6 +2433,7 @@ def web_search(
     refusing is already covered. If `url` is provided, fetches that page
     directly instead of searching.
     """
+    start = max(0, start)
     if url and url.strip():
         target = url.strip()
         cached = governor.cache_get(("url", target, start))

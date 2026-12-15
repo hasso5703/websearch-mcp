@@ -34,9 +34,6 @@ class HtmlToMdSyncTest(unittest.TestCase):
         self.assertIn("hello", html_to_markdown("<p>hello</p>"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FetchFixesTest(unittest.TestCase):
     def test_github_blob_to_raw(self):
@@ -235,3 +232,59 @@ class YoutubeTest(unittest.TestCase):
         out = _youtube_page_summary("https://www.youtube.com/watch?v=dQw4w9WgXcQ", html)
         self.assertIn("Title: Some Talk", out)
         self.assertIn("A talk about things.", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ReviewFixesTest(unittest.TestCase):
+    def test_pdf_extraction_past_first_window(self):
+        import io
+
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        from unsloth_mcp_search.web import _extract_pdf_text
+
+        writer = PdfWriter()
+        for i in range(30):
+            page = writer.add_blank_page(612, 792)
+            stream = DecodedStreamObject()
+            text = f"Page {i} " + "lorem ipsum dolor sit amet " * 40
+            stream.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
+            page[NameObject("/Contents")] = writer._add_object(stream)
+            font = DictionaryObject()
+            font.update(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }
+            )
+            page[NameObject("/Resources")] = DictionaryObject(
+                {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+            )
+        buf = io.BytesIO()
+        writer.write(buf)
+        out = _extract_pdf_text(buf.getvalue(), 512 * 1024)
+        self.assertGreater(len(out), 16000)
+        self.assertIn("Page 29", out)
+
+    def test_fake_ip_only_behind_proxy_refused_without_optout(self):
+        from unittest import mock
+
+        from unsloth_mcp_search import web
+
+        with (
+            mock.patch.object(web, "_explicit_proxy_applies", return_value=True),
+            mock.patch.object(
+                web,
+                "_resolve_with_budget",
+                return_value=(True, "", ["198.18.0.5"]),
+            ),
+            mock.patch.dict("os.environ", {}, clear=True),
+        ):
+            err, _body, _ct = web._fetch_url_raw("https://example.com/")
+        self.assertIn("fake-IP", err)
+        self.assertIn("UNSLOTH_MCP_DISABLE_DNS_PINNING", err)

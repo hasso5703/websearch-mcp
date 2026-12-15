@@ -12,9 +12,10 @@ Code is vendored from [unslothai/unsloth `studio/backend/core/inference/`](https
 
 Synced as of upstream commit `19607ff` (2026-12-14), covering everything
 web-relevant since `f2fa54f` (2026-08-24). `_html_to_md.py`,
-`_redaction.py` (upstream `core/research/redaction.py`) and
-`_youtube_transcript.py` (upstream `core/youtube_transcript.py`) are
-byte-identical to upstream; the web code tracks `tools.py` with only the
+`_redaction.py` (upstream `core/research/redaction.py`) is
+byte-identical to upstream; `_youtube_transcript.py` (upstream
+`core/youtube_transcript.py`) differs only in refusing player redirects and
+caption ports/userinfo; the web code tracks `tools.py` with only the
 standalone-glue changes (public function names, no sandbox/exec machinery,
 `UNSLOTH_MCP_DISABLE_DNS_PINNING` env name, explanatory comments kept).
 `ddgs` is pinned to upstream's `9.14.4` because the search hardening patches
@@ -43,10 +44,14 @@ Carried over from upstream in this sync (2026-12):
   inline JS/menus is reachable.
 - **Fake-IP DNS**: `198.18.0.0/15` answers accepted only for a public name
   and only when a resolver probe proves fake-IP (Clash/Surge-style);
-  literals stay refused. Behind an explicit proxy the hostname is sent to
-  the proxy under a local-name guard.
-- **Credential redaction**: a query holding a key/token/password is refused
-  before it reaches the engines (or the cache); queries capped at 2,000 chars.
+  literals stay refused. Behind an explicit proxy a fake-IP-only host is
+  refused unless the pinning opt-out above is set (the proxy then resolves
+  the hostname under a local-name guard); fake-IP addresses are never handed
+  to a proxy to dial.
+- **Credential redaction**: a query holding a labeled key/token/password
+  (`api_key=…`, `Bearer …`, known key shapes) is refused before it reaches
+  the engines (or the cache); queries capped at 2,000 chars. Best-effort,
+  like upstream: an unlabeled secret in prose can still slip through.
 - **Search**: engine tiers, independent Wikipedia API fallback (with an
   explicit warning), Yahoo section-layout parser, HTTP/1.1 replay on
   connection reset / DNS SERVFAIL, per-engine connect timeout, classified
