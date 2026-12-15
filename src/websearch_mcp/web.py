@@ -2,16 +2,19 @@
 # Adapted from Unsloth Studio (Copyright 2026-present the Unsloth AI Inc. team).
 # Original: https://github.com/unslothai/unsloth/blob/main/studio/backend/core/inference/tools.py
 
-"""Web search (DuckDuckGo via `ddgs`) + URL fetch with HTML→Markdown conversion.
+"""Multi-engine web search (via `ddgs`) + URL fetch with HTML→Markdown.
 
-Mirrors the behavior of Unsloth Studio's `web_search` tool:
-- `query` → DuckDuckGo search, returns up to 5 snippet results
+Adapted from Unsloth Studio's `web_search` tool:
+- `query` → hedged search across Brave/DuckDuckGo/Mojeek/Startpage/Yahoo
+            (see `_search.py`), returns up to 5 snippet results
 - `url`   → fetches that URL with SSRF protection, IP pinning, redirect handling,
             binary/PDF detection, and converts HTML to clean Markdown.
 
 Stripped of the Studio-specific session/sandbox/code-execution machinery, and of
 the `website_policy` (allow/block domain lists) and `cancel_event` plumbing that
 only make sense inside a Studio chat run. The overall fetch deadline is kept.
+websearch-mcp divergences (governor, browser profile, credential/port gates,
+untrusted-content wrapping, document cache) are marked in place.
 """
 
 from __future__ import annotations
@@ -2333,7 +2336,11 @@ def fetch_page_text(
             governor.cache_put(doc_key, encoded)
         return encoded
 
-    result, completed = governor.coalesce(("fetch", doc_key), leader, wait_timeout)
+    try:
+        result, completed = governor.coalesce(("fetch", doc_key), leader, wait_timeout)
+    except Exception as exc:  # noqa: BLE001 - clean message, no leakage
+        logger.debug("fetch_page_text failed (%s)", type(exc).__name__)
+        return "Failed to fetch URL: unexpected error."
     if not completed or result is None:
         return (
             "Fetch is busy: an identical fetch is still running. "
@@ -3036,11 +3043,13 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
                 "rate limiting this machine right now. Wait a few minutes "
                 'before searching again, or read a known page directly with {"url": "<URL>"}.'
             )
-        if error_kinds and all(
-            kind in ("empty", "throttled", "timeout") for kind in error_kinds
+        if error_kinds and (
+            "throttled" in error_kinds
+            or "timeout" in error_kinds
+            or all(kind == "empty" for kind in error_kinds)
         ):
-            # An empty sweep across engines is how rate limiting surfaces;
-            # say so honestly instead of claiming the query has no matches.
+            # An empty/throttled sweep across engines is how rate limiting
+            # surfaces; say so honestly instead of claiming no matches.
             if len(error_kinds) >= 2 or "throttled" in error_kinds or "timeout" in error_kinds:
                 return THROTTLED, (
                     "Search returned no results: the search engines are "
@@ -3095,13 +3104,11 @@ def _web_search_impl(
 
     Search calls run through an adaptive throttle, a short TTL cache, and a
     hard time budget (see `governor.py`) so a burst never trips the search
-    engines' bot limits or the MCP client's request timeout. URL fetches are
-    cached but otherwise pass straight through, since they already carry their
-    own per-request deadline.
-
-    ddgs fans the query out across its search engines, so a single engine
-    refusing is already covered. If `url` is provided, fetches that page
-    directly instead of searching.
+    engines' bot limits or the MCP client's request timeout. Engines are
+    hedged one backend at a time behind a circuit breaker (see `_search.py`).
+    URL fetches go through admission control and a document cache (see
+    `fetch_page_text`). If `url` is provided, fetches that page directly
+    instead of searching.
     """
     start = max(0, min(int(start), 10_000_000))
     max_results = max(1, min(int(max_results), 10))
