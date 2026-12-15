@@ -37,7 +37,7 @@ import zlib
 
 from html.parser import HTMLParser
 
-from ._env import env_bool
+from ._env import env_bool, env_float, env_int, env_str
 from .governor import EMPTY, ERROR, OK, THROTTLED, governor
 
 logger = logging.getLogger(__name__)
@@ -195,14 +195,124 @@ _HTML_LEADING_RE = re.compile(
 # would collapse its headings, lists and fenced code onto one line.
 _HTML_DOCUMENT_RE = re.compile(r"<(?:!doctype\s+html\b|/?(?:html|head|body)\b)")
 
-_USER_AGENTS = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+# Browser profile (websearch-mcp): page fetches present a coherent recent
+# browser identity by default (WEBSEARCH_MCP_BROWSER_PROFILE=off for an
+# honest crawler UA with minimal headers). This is compatibility, not
+# evasion: no CAPTCHA solving, no login, no paywall or robots bypass.
+# Accept-Encoding only names codings this fetcher can decode (gzip/deflate),
+# never br/zstd. One profile is picked per fetch and kept across its
+# redirect hops. API calls (GitHub, Wikipedia) keep their own UA via
+# extra_headers.
+_HONEST_UA = "websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)"
+_BROWSER_PROFILES = (
+    {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "family": "chrome",
+        "platform": '"Windows"',
+    },
+    {
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "family": "chrome",
+        "platform": '"macOS"',
+    },
+    {
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "family": "chrome",
+        "platform": '"Linux"',
+    },
+    {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "family": "firefox",
+        "platform": None,
+    },
+    {
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "family": "firefox",
+        "platform": None,
+    },
+    {
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        "family": "safari",
+        "platform": None,
+    },
 )
+_BROWSER_ACCEPT = (
+    "text/html,application/xhtml+xml,application/xml;q=0.9,"
+    "image/avif,image/webp,image/apng,*/*;q=0.8"
+)
+
+
+def _browser_profile_enabled() -> bool:
+    return env_bool(True, "BROWSER_PROFILE")
+
+
+def _fetch_headers(
+    host_header: str,
+    profile: dict | None,
+    *,
+    accept_encoding: str = "gzip, deflate",
+    fetch_site: str = "none",
+) -> dict:
+    """Request headers in browser order for one hop.
+
+    ``profile=None`` is the honest-crawler mode: own UA, minimal headers.
+    ``fetch_site`` is the Sec-Fetch-Site value (none/same-origin/cross-site).
+    """
+    if profile is None:
+        return {
+            "Host": host_header,
+            "User-Agent": _HONEST_UA,
+            "Accept": "text/html,application/xhtml+xml,text/plain,application/pdf,*/*;q=0.5",
+            "Accept-Encoding": accept_encoding,
+        }
+    accept_language = env_str(
+        "fr-FR,fr;q=0.9,en;q=0.8", "ACCEPT_LANGUAGE"
+    ).strip() or "fr-FR,fr;q=0.9,en;q=0.8"
+    # Header values must stay single-line ASCII-ish; drop anything odd.
+    accept_language = "".join(
+        ch for ch in accept_language if 32 <= ord(ch) < 127
+    )[:200]
+    family = profile["family"]
+    headers: dict[str, str] = {"Host": host_header}
+    if family == "chrome":
+        headers["Connection"] = "keep-alive"
+        headers["sec-ch-ua"] = (
+            '"Chromium";v="140", "Google Chrome";v="140", "Not?A_Brand";v="24"'
+        )
+        headers["sec-ch-ua-mobile"] = "?0"
+        headers["sec-ch-ua-platform"] = profile["platform"]
+        headers["Upgrade-Insecure-Requests"] = "1"
+        headers["User-Agent"] = profile["ua"]
+        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Sec-Fetch-Site"] = fetch_site
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-User"] = "?1"
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Accept-Encoding"] = accept_encoding
+        headers["Accept-Language"] = accept_language
+    elif family == "firefox":
+        headers["User-Agent"] = profile["ua"]
+        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Accept-Language"] = accept_language
+        headers["Accept-Encoding"] = accept_encoding
+        headers["Connection"] = "keep-alive"
+        headers["Upgrade-Insecure-Requests"] = "1"
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = fetch_site
+        headers["Sec-Fetch-User"] = "?1"
+    else:  # safari
+        headers["User-Agent"] = profile["ua"]
+        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Accept-Language"] = accept_language
+        headers["Accept-Encoding"] = accept_encoding
+        headers["Connection"] = "keep-alive"
+        headers["Upgrade-Insecure-Requests"] = "1"
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = fetch_site
+    return headers
+
 
 _tls_ctx = ssl.create_default_context()
 
@@ -1506,7 +1616,7 @@ def _fetch_url_raw(
         max_bytes = _MAX_FETCH_BYTES
         current_url = url
         current_host = canonical_host
-        ua = random.choice(_USER_AGENTS)
+        profile = random.choice(_BROWSER_PROFILES) if _browser_profile_enabled() else None
 
         for _hop in range(5):
             budget_error = _fetch_budget_exceeded(deadline)
@@ -1584,11 +1694,12 @@ def _fetch_url_raw(
                 handlers.append(urllib.request.ProxyHandler({}))
             opener = urllib.request.build_opener(*handlers)
 
-            headers = {
-                "User-Agent": ua,
-                "Host": validated_netloc,
-                "Accept-Encoding": "gzip, deflate",
-            }
+            # An explicit UA (GitHub/Wikipedia API) gets honest minimal
+            # headers, not browser client hints that would contradict it.
+            effective_profile = (
+                None if extra_headers and "User-Agent" in extra_headers else profile
+            )
+            headers = _fetch_headers(validated_netloc, effective_profile)
             if extra_headers:
                 headers.update(extra_headers)
             req = urllib.request.Request(request_url, headers=headers)
