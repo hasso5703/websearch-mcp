@@ -1,7 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Stdlib HTML-to-Markdown (replaces GPL html2text); main_content=True scopes to article/main."""
+"""Stdlib HTML-to-Markdown (replaces GPL html2text); main_content=True scopes to article/main.
+
+Adapted from Unsloth Studio, with deliberate divergences from upstream
+(kept small and marked ``websearch-mcp`` below): relative link/image URLs
+are resolved against the page base (``<base href>`` honored), link schemes
+are allowlisted (http/https/mailto; javascript:/data:/file: neutralized),
+destinations are escaped, images render as ``![alt](url)``, table captions
+are emitted separately and irregular rows are padded to a rectangle, and
+open-tag lookup is indexed so stray end tags cannot make conversion
+quadratic. Upstream resyncs must re-apply these.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +21,7 @@ import re
 import secrets
 import unicodedata
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 __all__ = ["SiteLinks", "html_to_markdown"]
 
@@ -206,6 +216,28 @@ def _innermost_index(stack: list, tag: str) -> int:
         return last - operator.indexOf(reversed(stack), tag)
     except ValueError:
         return -1
+
+
+def _latest_closable(open_at: dict, tag: str, barriers: frozenset) -> int | None:
+    """Index of the innermost open element ``tag`` implicitly closes, else None.
+
+    Indexed equivalent of scanning the open-tag stack backward: the first
+    element met that is either closable by ``tag`` or a scope barrier
+    decides. A name that is both (``td``) closes, matching the scan order.
+    """
+    candidate = -1
+    for name, closers in _IMPLICIT_CLOSERS.items():
+        if tag in closers:
+            positions = open_at.get(name)
+            if positions and positions[-1] > candidate:
+                candidate = positions[-1]
+    if candidate < 0:
+        return None
+    for name in barriers:
+        positions = open_at.get(name)
+        if positions and positions[-1] > candidate:
+            return None
+    return candidate
 
 
 # A nested container makes an inner item a descendant, so recovery must stop there.
@@ -666,6 +698,79 @@ class _HeaderFrame:
         return "".join(self.parts)
 
 
+
+# websearch-mcp: destination resolution/escaping for links and images.
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+_LINK_SCHEMES = frozenset({"http", "https", "mailto"})
+_IMAGE_SCHEMES = frozenset({"http", "https"})
+
+
+def _resolve_destination(raw: str | None, base_url: str | None, *, image: bool = False) -> str | None:
+    """Absolute, allowlisted destination for a link/image, else None.
+
+    Relative references resolve against ``base_url`` (the page URL, updated
+    by a ``<base href>``); without a base they are kept relative. Schemes
+    outside the allowlist (javascript:, data:, file:, ...) return None so
+    the caller renders text only.
+    """
+    if not raw:
+        return None
+    # Browsers strip tabs/newlines inside URLs; do the same before judging
+    # the scheme so "java\tscript:" cannot slip past the allowlist.
+    dest = re.sub(r"[\t\r\n]", "", raw).strip()
+    if not dest:
+        return None
+    allowed = _IMAGE_SCHEMES if image else _LINK_SCHEMES
+    match = _SCHEME_RE.match(dest)
+    if match:
+        return dest if match[1].lower() in allowed else None
+    if dest.startswith("//"):
+        scheme = urlsplit(base_url).scheme if base_url else ""
+        return f"{scheme or 'https'}:{dest}"
+    if base_url:
+        try:
+            resolved = urljoin(base_url, dest)
+        except ValueError:
+            return None
+        match = _SCHEME_RE.match(resolved)
+        if match and match[1].lower() not in allowed:
+            return None
+        return resolved
+    return dest
+
+
+def _escape_destination(dest: str) -> str:
+    """Escape a Markdown link destination so it cannot break out of ``()``."""
+    out: list[str] = []
+    depth = 0
+    for char in dest:
+        if char == "\\":
+            out.append("\\\\")
+        elif char == "(":
+            depth += 1
+            out.append(char)
+        elif char == ")" and depth == 0:
+            out.append("\\)")
+        elif char == " ":
+            out.append("%20")
+        elif char == "<":
+            out.append("%3C")
+        elif char == ">":
+            out.append("%3E")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"%{ord(char):02X}")
+        else:
+            if char == ")":
+                depth -= 1
+            out.append(char)
+    return "".join(out)
+
+
+def _escape_alt_text(text: str) -> str:
+    text = re.sub(r"\s+", " ", text).strip()[:300]
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
 class SiteLinks:
     """Same-site links as rendered, so a page too long for its budget can drop their URLs."""
 
@@ -745,6 +850,9 @@ class _TableFrame:
         "in_row",
         "outer_bq_depth",
         "parts",
+        "rows",
+        "caption",
+        "separator",
     )
 
     def __init__(self, renderer: _MarkdownRenderer):
@@ -759,6 +867,9 @@ class _TableFrame:
         self.cell_rowspan = renderer._cell_rowspan
         self.row_spans = renderer._row_spans
         self.in_row = renderer._in_row
+        self.rows = renderer._table_rows
+        self.caption = renderer._table_caption
+        self.separator = renderer._table_separator
         self.outer_bq_depth = len(renderer._bq_stack)
         self.parts: list[str] = []
 
@@ -771,6 +882,7 @@ class _TitleButtonScan:
     def __init__(self) -> None:
         self.keep: set[tuple[int, int]] = set()  # HTMLParser.getpos() of each kept <button>
         self._open: list[str] = []
+        self._open_at: dict[str, list[int]] = {}  # websearch-mcp: O(1) end-tag lookup
         self._namespaces: list[str] = []
         self._html_integration: list[bool] = []
         self._closable_open = (
@@ -803,6 +915,7 @@ class _TitleButtonScan:
         integration = namespace != "html" and self._is_html_integration_point(
             tag, namespace, attr_dict
         )
+        self._open_at.setdefault(tag, []).append(len(self._open))
         self._open.append(tag)
         namespaces.append(namespace)
         self._html_integration.append(integration)
@@ -821,9 +934,9 @@ class _TitleButtonScan:
                 self._button_frame = frame
 
     def endtag(self, tag: str) -> None:
-        i = _innermost_index(self._open, tag)
-        if i >= 0:
-            self._pop_to(i)
+        positions = self._open_at.get(tag)
+        if positions:
+            self._pop_to(positions[-1])
 
     def data(self, data: str) -> None:
         if self._muted or not data.strip():
@@ -876,14 +989,7 @@ class _TitleButtonScan:
             return
         barriers = _IMPLICIT_CLOSE_BARRIERS.get(tag, frozenset())
         while True:
-            close_at = None
-            for i in range(len(self._open) - 1, -1, -1):
-                name = self._open[i]
-                if tag in _IMPLICIT_CLOSERS.get(name, ()):
-                    close_at = i
-                    break
-                if name in barriers:
-                    break
+            close_at = _latest_closable(self._open_at, tag, barriers)
             if close_at is None:
                 return
             self._pop_to(close_at)
@@ -901,6 +1007,8 @@ class _TitleButtonScan:
             self._close_headings(i)
         if self._closable_open:
             self._closable_open -= sum(1 for name in self._open[i:] if name in _IMPLICIT_CLOSERS)
+        for name in self._open[i:]:
+            self._open_at[name].pop()
         del self._open[i:]
         del self._namespaces[i:]
         del self._html_integration[i:]
@@ -1093,6 +1201,7 @@ class _MarkdownRenderer(HTMLParser):
         header_decisions: list[bool] | None = None,
         site_links: SiteLinks | None = None,
         page_span_limit: int | None = None,
+        base_url: str | None = None,
     ):
         # charrefs must decode inside their text run: decoded apart, they left <pre> and gained a stray ';' (#17199)
         super().__init__(convert_charrefs = True)
@@ -1104,6 +1213,10 @@ class _MarkdownRenderer(HTMLParser):
         self.order_labels: dict[tuple[int, int], str] = {}
         self._title_scan: _TitleButtonScan | None = None
         self._site_links = site_links
+        # websearch-mcp: page URL for resolving relative links/images;
+        # a <base href> replaces it (first one wins, as in browsers).
+        self._base_url = base_url
+        self._base_seen = False
         self._out: list[str] = []
         self._skip_tags: list[str] = []
         # tag indices in _skip_tags avoid rescanning the stack for end tags
@@ -1188,6 +1301,13 @@ class _MarkdownRenderer(HTMLParser):
         self._scope_span_limit: int = self._span_char_limit
         self._page_span_left: int | None = page_span_limit
         self._in_row: bool = False
+        # websearch-mcp: outer-table rows are buffered so irregular rows can
+        # be padded to a rectangle; the caption is emitted separately.
+        self._table_rows: list[list[str]] = []
+        self._table_caption: str = ""
+        self._table_separator: bool = False
+        self._in_caption: bool = False
+        self._caption_parts: list[str] = []
 
         self._in_pre: bool = False
         self._pre_parts: list[str] = []
@@ -1256,6 +1376,8 @@ class _MarkdownRenderer(HTMLParser):
         self._emit_target().append(text)
 
     def _emit_target(self) -> list[str]:
+        if self._in_caption:
+            return self._caption_parts
         frame = self._header_stack[-1] if self._header_stack else None
         if frame is not None and not self._nested_buffer_open(frame):
             return frame.parts
@@ -1389,16 +1511,21 @@ class _MarkdownRenderer(HTMLParser):
         self._cell_rowspan = 1
         self._row_spans = {}
         self._in_row = False
+        self._table_rows = []
+        self._table_caption = ""
+        self._table_separator = False
         self._emit("\n\n")
 
     def _finish_table(self) -> None:
+        self._finish_caption()
         self._finish_cell()
         self._finish_row()
         self._row_spans = {}
-        self._emit("\n")
         if not self._table_stack:
+            self._emit_table()
             self._in_table = False
             return
+        self._emit("\n")
 
         frame = self._table_stack.pop()
         nested = "".join(frame.parts)
@@ -1413,8 +1540,45 @@ class _MarkdownRenderer(HTMLParser):
         self._cell_rowspan = frame.cell_rowspan
         self._row_spans = frame.row_spans
         self._in_row = frame.in_row
+        self._table_rows = frame.rows
+        self._table_caption = frame.caption
+        self._table_separator = frame.separator
         self._in_table = True
         self._emit_replay(nested)
+
+    def _emit_table(self) -> None:
+        """Emit the buffered outer table: caption first, rows padded."""
+        if self._table_caption:
+            self._emit_replay(self._table_caption + "\n\n")
+            self._table_caption = ""
+        rows, self._table_rows = self._table_rows, []
+        if not rows:
+            self._emit("\n")
+            return
+        width = max(len(row) for row in rows)
+        for index, row in enumerate(rows):
+            padded = row + [""] * (width - len(row))
+            self._emit_replay("| " + " | ".join(padded) + " |\n")
+            if index == 0 and self._table_separator:
+                self._emit("| " + " | ".join("---" for _ in range(width)) + " |\n")
+        self._table_separator = False
+        self._emit("\n")
+
+    def _finish_caption(self) -> None:
+        if not self._in_caption:
+            return
+        self._in_caption = False
+        text = re.sub(r"\s+", " ", "".join(self._caption_parts)).strip()
+        self._caption_parts = []
+        if not text:
+            return
+        if self._table_stack:
+            # Nested table: caption flattens with the rest of its content.
+            self._emit_replay(text + "\n")
+        elif self._table_caption:
+            self._table_caption += " " + text
+        else:
+            self._table_caption = text
 
     def _finish_cell(self) -> None:
         if not self._in_cell:
@@ -1499,12 +1663,11 @@ class _MarkdownRenderer(HTMLParser):
             self._current_row = []
             self._row_has_th = False
             return
-        line = "| " + " | ".join(self._current_row) + " |"
-        self._emit_replay(line + "\n")
+        # websearch-mcp: buffer the row; _emit_table pads irregular rows.
         if not self._header_row_done and (self._row_has_th or self._is_first_row):
-            sep = "| " + " | ".join("---" for _ in self._current_row) + " |"
-            self._emit(sep + "\n")
+            self._table_separator = True
             self._header_row_done = True
+        self._table_rows.append(self._current_row)
         self._is_first_row = False
         self._current_row = []
         self._row_has_th = False
@@ -1546,10 +1709,14 @@ class _MarkdownRenderer(HTMLParser):
         self._emit_as_heading = self._link_had_heading and not partial
         self._link_had_heading = False
         self._link_header_chars = 0
-        if href and text:
-            link = f"[{text}]({href})"
+        # websearch-mcp: resolve relative hrefs, neutralize non-allowlisted
+        # schemes (text only), escape the destination.
+        resolved = _resolve_destination(href, self._base_url) if href else None
+        if resolved and text:
+            shown = text if "](" in text else text.replace("[", "\\[").replace("]", "\\]")
+            link = f"[{shown}]({_escape_destination(resolved)})"
             if self._site_links is not None and not self._inline_code_depth:
-                link = self._site_links.note(link, text, href)
+                link = self._site_links.note(link, text, resolved)
             self._emit(link)
         elif text:
             self._emit(text)
@@ -1579,15 +1746,9 @@ class _MarkdownRenderer(HTMLParser):
             return
         barriers = _IMPLICIT_CLOSE_BARRIERS.get(tag, frozenset())
         while True:
-            close_at = None
-            for i in range(len(self._open_tags) - 1, -1, -1):
-                name = self._open_tags[i]
-                if tag in _IMPLICIT_CLOSERS.get(name, ()):
-                    close_at = i
-                    break
-                # A barrier container re-scopes the item; stop before it.
-                if name in barriers:
-                    break
+            # websearch-mcp: indexed lookup; a stack scan here is quadratic
+            # when a barrier keeps the closable element open.
+            close_at = _latest_closable(self._open_at, tag, barriers)
             if close_at is None:
                 break
             closed = self._open_tags[close_at]
@@ -1772,8 +1933,9 @@ class _MarkdownRenderer(HTMLParser):
         if hidden is None:
             hidden = _is_hidden_element(attr_dict)
         if tag not in _VOID_TAGS:
-            if tag in _INDEXED_OPEN_TAGS:
-                self._open_at.setdefault(tag, []).append(len(self._open_tags))
+            # websearch-mcp: index every open tag, not just scoped ones, so
+            # _exit_tag never scans the stack (stray end tags were quadratic).
+            self._open_at.setdefault(tag, []).append(len(self._open_tags))
             self._open_tags.append(tag)
             if tag in _IMPLICIT_CLOSERS:
                 self._closable_open += 1
@@ -1836,7 +1998,8 @@ class _MarkdownRenderer(HTMLParser):
         # Flush the heading here while the tee still recognises it; it emits only after its mark pops
         if self._in_link and tag == "a" and self._heading_marks:
             self._finish_link()
-        i = -1 if tag in _VOID_TAGS else _innermost_index(self._open_tags, tag)
+        positions = None if tag in _VOID_TAGS else self._open_at.get(tag)
+        i = positions[-1] if positions else -1
         if i >= 0:
             self._truncate_open_tags(i)
             # an explicit </a> finishes in _close_rendered_tag
@@ -1951,6 +2114,20 @@ class _MarkdownRenderer(HTMLParser):
         title_button = (
             tag == "button" and bool(self.title_buttons) and self.getpos() in self.title_buttons
         )
+        # websearch-mcp: first <base href> (in head or bare) rebases relative
+        # links/images; one buried in skipped furniture does not count.
+        if (
+            tag == "base"
+            and not self._base_seen
+            and all(name == "head" for name in self._skip_tags)
+            and not self._hidden_marks
+        ):
+            href = attr_dict.get("href")
+            if href:
+                self._base_seen = True
+                resolved = _resolve_destination(href, self._base_url, image=True)
+                if resolved and _SCHEME_RE.match(resolved):
+                    self._base_url = resolved
         if self._skip_tags and tag == "button" and self._skipped_tag_namespace(tag) == "html":
             button = self._last_skip_position("button", "html")
             if button >= 0 and self._skip_target_in_scope(tag, button):
@@ -2177,8 +2354,29 @@ class _MarkdownRenderer(HTMLParser):
             if tag == "th":
                 self._row_has_th = True
 
+        elif tag == "caption":
+            if self._in_table and not self._in_cell:
+                self._in_caption = True
+                self._caption_parts = []
+
         elif tag == "img":
-            return
+            # websearch-mcp: images render as Markdown (or alt text alone);
+            # inside a link this yields [![alt](src)](href).
+            alt = attr_dict.get("alt")
+            src = (
+                attr_dict.get("src")
+                or attr_dict.get("data-src")
+                or (attr_dict.get("srcset") or "").split(",", 1)[0].strip().split(" ")[0]
+                or (attr_dict.get("data-srcset") or "").split(",", 1)[0].strip().split(" ")[0]
+            )
+            resolved = _resolve_destination(src, self._base_url, image=True)
+            if resolved:
+                shown_alt = _escape_alt_text(alt or "")
+                self._count_header_text(alt or "")
+                self._emit(f"![{shown_alt}]({_escape_destination(resolved)})")
+            elif alt and alt.strip():
+                self._count_header_text(alt)
+                self._emit(f"[image: {_escape_alt_text(alt)}]")
 
     def handle_endtag(self, tag: str) -> None:
         if self._record is not None:
@@ -2313,6 +2511,9 @@ class _MarkdownRenderer(HTMLParser):
             self._finish_row()
             self._row_spans = {}
 
+        elif tag == "caption":
+            self._finish_caption()
+
         elif tag == "table":
             self._finish_table()
 
@@ -2445,8 +2646,11 @@ class _MarkdownRenderer(HTMLParser):
 
         while self._table_stack:
             self._finish_table()
-        self._finish_cell()
-        self._finish_row()
+        if self._in_table:
+            self._finish_table()
+        else:
+            self._finish_cell()
+            self._finish_row()
 
         if self._in_pre:
             self._drain_pre()
@@ -2594,6 +2798,7 @@ def _new_renderer(
     span_char_limit: int | None = None,
     header_decisions: list[bool] | None = None,
     tokens: _TokenLog | None = None,
+    base_url: str | None = None,
 ) -> _MarkdownRenderer:
     def build(
         title_buttons: frozenset[tuple[int, int]], scan: _TitleButtonScan | None
@@ -2605,6 +2810,7 @@ def _new_renderer(
             span_char_limit = 2 * len(source_html) if span_char_limit is None else span_char_limit,
             header_decisions = header_decisions,
             page_span_limit = 2 * len(source_html),
+            base_url = base_url,
         )
         renderer.title_buttons = title_buttons
         renderer.tab_labels, renderer.panel_labels, renderer.order_labels = tab_labels
@@ -2644,8 +2850,11 @@ def _render(
     strip_header: bool = False,
     site_links: SiteLinks | None = None,
     span_char_limit: int | None = None,
+    base_url: str | None = None,
 ) -> str:
-    renderer = _new_renderer(source_html, scope_tags, strip_header, site_links, span_char_limit)
+    renderer = _new_renderer(
+        source_html, scope_tags, strip_header, site_links, span_char_limit, base_url = base_url
+    )
     return _cleanup("".join(renderer._out))
 
 
@@ -2655,6 +2864,7 @@ def _select_main_scope_render(
     site_links: SiteLinks | None,
     span_char_limit: int | None = None,
     tokens: _TokenLog | None = None,
+    base_url: str | None = None,
 ) -> tuple[int, str, int, int]:
     """return the best eligible score, subtree, count, and visible length; cap header credit at retained prose."""
     renderer = _new_renderer(
@@ -2664,6 +2874,7 @@ def _select_main_scope_render(
         site_links = site_links,
         span_char_limit = span_char_limit,
         tokens = tokens,
+        base_url = base_url,
     )
     # generated span cells must not lift a scope past the content gate or rank; only span pages pay this second pass
     scoring = (
@@ -2674,6 +2885,7 @@ def _select_main_scope_render(
             span_char_limit = 0,
             header_decisions = renderer.header_decisions,
             tokens = tokens,
+            base_url = base_url,
         )
         if renderer._has_generated_spans
         else renderer
@@ -2713,8 +2925,11 @@ def _render_main_document(
     site_links: SiteLinks | None,
     span_char_limit: int,
     tokens: _TokenLog | None = None,
+    base_url: str | None = None,
 ) -> tuple[int, str]:
-    renderer = _new_renderer(source_html, None, True, site_links, span_char_limit, tokens = tokens)
+    renderer = _new_renderer(
+        source_html, None, True, site_links, span_char_limit, tokens = tokens, base_url = base_url
+    )
     rendered = _strip_boilerplate_lines(_cleanup("".join(renderer._out)), site_links)
     scoring = (
         _new_renderer(
@@ -2724,6 +2939,7 @@ def _render_main_document(
             span_char_limit = 0,
             header_decisions = renderer.header_decisions,
             tokens = tokens,
+            base_url = base_url,
         )
         if renderer._has_generated_spans
         else renderer
@@ -2856,8 +3072,9 @@ def html_to_markdown(
     main_content: bool = False,
     site_links: SiteLinks | None = None,
     max_span_chars: int | None = None,
+    base_url: str | None = None,
 ) -> str:
-    """convert HTML to Markdown; main_content prefers a dominant article or main subtree, site_links records same-site links without changing output, and max_span_chars limits generated table cells."""
+    """convert HTML to Markdown; main_content prefers a dominant article or main subtree, site_links records same-site links without changing output, max_span_chars limits generated table cells, and base_url resolves relative links/images (a <base href> in the document overrides it)."""
     source_html = source_html.replace("\r\n", "\n").replace("\r", "\n")
     source_html = _LONG_DECIMAL_REF.sub(_short_decimal_ref, source_html)
     span_limit = 2 * len(source_html)
@@ -2871,14 +3088,14 @@ def html_to_markdown(
         tokens = _TokenLog(armed = not has_article)
         if has_article:
             length, rendered, articles, article_visible = _select_main_scope_render(
-                source_html, "article", site_links, span_limit, tokens
+                source_html, "article", site_links, span_limit, tokens, base_url
             )
         else:
             length, rendered, articles, article_visible = 0, "", 0, 0
         if length < _MIN_MAIN_CONTENT_CHARS or articles > 1:
             if _MAIN_START.search(source_html) is not None:
                 main_length, main_rendered, _, main_visible = _select_main_scope_render(
-                    source_html, "main", site_links, span_limit, tokens
+                    source_html, "main", site_links, span_limit, tokens, base_url
                 )
             else:
                 main_length, main_rendered, main_visible = 0, "", 0
@@ -2886,7 +3103,7 @@ def html_to_markdown(
                 tokens.armed = tokens.armed or _SPAN_ATTR.search(source_html) is not None
             if articles > 2 and main_length < _MIN_MAIN_CONTENT_CHARS:
                 main_length, full_rendered = _render_main_document(
-                    source_html, site_links, span_limit, tokens
+                    source_html, site_links, span_limit, tokens, base_url
                 )
                 main_rendered = full_rendered
                 main_visible = main_length
@@ -2897,18 +3114,18 @@ def html_to_markdown(
         if length < _MIN_MAIN_CONTENT_CHARS:
             if not full_rendered:
                 _, full_rendered = _render_main_document(
-                    source_html, site_links, span_limit, tokens
+                    source_html, site_links, span_limit, tokens, base_url
                 )
             rendered = full_rendered
     else:
-        rendered = _render(source_html, None, site_links = site_links, span_char_limit = span_limit)
+        rendered = _render(source_html, None, site_links = site_links, span_char_limit = span_limit, base_url = base_url)
     if not rendered.strip() and _NOSCRIPT_TAG.search(source_html):
         # read whole: scoped, a link card's <article> inside one post would stand in for the thread
         exposed = _NOSCRIPT_TAG.sub(r"<\1div", source_html)
         if main_content:
-            visible, fallback = _render_main_document(exposed, site_links, span_limit)
+            visible, fallback = _render_main_document(exposed, site_links, span_limit, base_url = base_url)
         else:
-            fallback = _render(exposed, None, site_links = site_links, span_char_limit = span_limit)
+            fallback = _render(exposed, None, site_links = site_links, span_char_limit = span_limit, base_url = base_url)
             visible = _visible_chars(
                 site_links.clean(fallback) if site_links is not None else fallback
             )

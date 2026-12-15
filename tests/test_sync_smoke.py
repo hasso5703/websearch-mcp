@@ -287,4 +287,4 @@ class ReviewFixesTest(unittest.TestCase):
         ):
             err, _body, _ct = web._fetch_url_raw("https://example.com/")
         self.assertIn("fake-IP", err)
-        self.assertIn("UNSLOTH_MCP_DISABLE_DNS_PINNING", err)
+        self.assertIn("WEBSEARCH_MCP_DISABLE_DNS_PINNING", err)
