@@ -16,7 +16,6 @@ quadratic. Upstream resyncs must re-apply these.
 from __future__ import annotations
 
 import itertools
-import operator
 import re
 import secrets
 import unicodedata
@@ -205,17 +204,6 @@ _IMPLICIT_CLOSERS: dict = {
 }
 # a start tag outside every closer set can close nothing, so implicit-close recovery skips its scan
 _ANY_IMPLICIT_CLOSER = frozenset().union(*_IMPLICIT_CLOSERS.values())
-
-
-def _innermost_index(stack: list, tag: str) -> int:
-    """Index of the last ``tag`` in ``stack``, else -1; searches backward from the top without copying."""
-    last = len(stack) - 1
-    if last >= 0 and stack[last] == tag:
-        return last
-    try:
-        return last - operator.indexOf(reversed(stack), tag)
-    except ValueError:
-        return -1
 
 
 def _latest_closable(open_at: dict, tag: str, barriers: frozenset) -> int | None:
