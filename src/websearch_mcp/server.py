@@ -2,7 +2,7 @@
 """Stdio MCP server exposing Unsloth Studio's `web_search` tool.
 
 Connect from Claude Code:
-    claude mcp add unsloth-search uvx -- unsloth-mcp-search
+    claude mcp add websearch uvx -- websearch-mcp
 
 The exposed tool matches Unsloth Studio's behavior verbatim: a single
 `web_search` tool that does DuckDuckGo search when given `query`, or fetches
@@ -15,7 +15,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .web import web_search as _web_search
 
-mcp = FastMCP("unsloth-mcp-search")
+mcp = FastMCP("websearch-mcp")
 
 
 @mcp.tool()
@@ -38,7 +38,7 @@ def web_search(query: str = "", url: str = "", start: int = 0) -> str:
 
 
 def main() -> None:
-    """Stdio entry point; run with `unsloth-mcp-search` after install."""
+    """Stdio entry point; run with `websearch-mcp` after install."""
     mcp.run()
 
 

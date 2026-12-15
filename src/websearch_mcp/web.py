@@ -37,6 +37,7 @@ import zlib
 
 from html.parser import HTMLParser
 
+from ._env import env_bool
 from .governor import EMPTY, ERROR, OK, THROTTLED, governor
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,7 @@ _SEARCH_QUERY_MAX_CHARS = 2000
 # policy and TLS interception; disables DNS pinning (weakens rebinding defense).
 # Only honored when urllib actually routes the request through a configured
 # proxy; a direct fetch stays pinned to the validated IP either way.
-_DISABLE_DNS_PINNING_ENV = "UNSLOTH_MCP_DISABLE_DNS_PINNING"
+_DISABLE_DNS_PINNING_ENV = "WEBSEARCH_MCP_DISABLE_DNS_PINNING"
 # How a lookup that found no address starts, as opposed to a refused one.
 _RESOLVE_FAILED = "Failed to resolve host"
 
@@ -1531,7 +1532,7 @@ def _fetch_url_raw(
             ok, reason, pinned_ips = _resolve_with_budget(
                 current_host, cp.port or (443 if cp.scheme == "https" else 80), deadline
             )
-            named = proxied and os.environ.get(_DISABLE_DNS_PINNING_ENV) == "1"
+            named = proxied and env_bool(False, "DISABLE_DNS_PINNING")
             if proxied and not named:
                 # Never hand a fake-IP address to an explicit proxy (it would
                 # dial it in its own network), and never send the hostname
@@ -2271,7 +2272,7 @@ def _wikipedia_search(query, max_results, timeout, deadline):
         "https://en.wikipedia.org/w/api.php?" + params,
         timeout = timeout,
         deadline = deadline,
-        extra_headers = {"User-Agent": "unsloth-mcp-search/1.0 (https://github.com/hasso5703/unsloth-mcp-search)"},
+        extra_headers = {"User-Agent": "websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)"},
     )
     if error:
         raise RuntimeError(error)
