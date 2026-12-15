@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Offline smoke tests for the upstream sync (no network access).
 
-Run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+Run: python3 -m unittest discover -s tests -v  (package installed)
 """
 
 import unittest
 
-from unsloth_mcp_search._html_to_md import html_to_markdown
+from websearch_mcp._html_to_md import html_to_markdown
 
 
 class HtmlToMdSyncTest(unittest.TestCase):
@@ -37,7 +37,7 @@ class HtmlToMdSyncTest(unittest.TestCase):
 
 class FetchFixesTest(unittest.TestCase):
     def test_github_blob_to_raw(self):
-        from unsloth_mcp_search.web import _github_blob_raw_url
+        from websearch_mcp.web import _github_blob_raw_url
 
         self.assertEqual(
             _github_blob_raw_url("https://github.com/o/r/blob/main/src/x.py"),
@@ -47,7 +47,7 @@ class FetchFixesTest(unittest.TestCase):
         self.assertIsNone(_github_blob_raw_url("https://example.com/o/r/blob/main/x"))
 
     def test_meta_charset_sniffing(self):
-        from unsloth_mcp_search.web import _sniff_meta_charset
+        from websearch_mcp.web import _sniff_meta_charset
 
         self.assertEqual(
             _sniff_meta_charset(b"<meta charset='windows-1252'>", "text/html"), "cp1252"
@@ -61,7 +61,7 @@ class FetchFixesTest(unittest.TestCase):
         self.assertIsNone(_sniff_meta_charset(b"<p>hi</p>", "text/html"))
 
     def test_bot_check_detection(self):
-        from unsloth_mcp_search.web import _is_bot_check
+        from websearch_mcp.web import _is_bot_check
 
         class Headers(dict):
             def get(self, key, default=None):
@@ -77,7 +77,7 @@ class FetchFixesTest(unittest.TestCase):
 
 class PaginationTest(unittest.TestCase):
     def test_truncate_windows(self):
-        from unsloth_mcp_search.web import _truncate_page_text
+        from websearch_mcp.web import _truncate_page_text
 
         text = "x" * 40000
         first = _truncate_page_text(text, 16000)
@@ -95,7 +95,7 @@ class MultiAddressTest(unittest.TestCase):
     def test_pinned_walk_skips_dead_address(self):
         import socket
 
-        from unsloth_mcp_search.web import _pinned_create_connection
+        from websearch_mcp.web import _pinned_create_connection
 
         server = socket.socket()
         server.bind(("127.0.0.2", 0))
@@ -110,7 +110,7 @@ class MultiAddressTest(unittest.TestCase):
             server.close()
 
     def test_validate_rejects_non_public(self):
-        from unsloth_mcp_search.web import _validate_and_resolve_host
+        from websearch_mcp.web import _validate_and_resolve_host
 
         ok, reason, ips = _validate_and_resolve_host("127.0.0.1", 80)
         self.assertFalse(ok)
@@ -120,7 +120,7 @@ class MultiAddressTest(unittest.TestCase):
 
 class MetaRefreshGzipTest(unittest.TestCase):
     def test_meta_refresh_target(self):
-        from unsloth_mcp_search.web import _meta_refresh_target
+        from websearch_mcp.web import _meta_refresh_target
 
         body = b'<html><head><meta http-equiv="refresh" content="0; url=/next"></head>'
         self.assertEqual(
@@ -137,7 +137,7 @@ class MetaRefreshGzipTest(unittest.TestCase):
         import io
         import zlib
 
-        from unsloth_mcp_search.web import _ContentDecoder, _read_capped_body
+        from websearch_mcp.web import _ContentDecoder, _read_capped_body
 
         for coding, payload in (
             ("gzip", gzip.compress(b"hello gzip")),
@@ -154,19 +154,19 @@ class MetaRefreshGzipTest(unittest.TestCase):
 
 class RedactionTest(unittest.TestCase):
     def test_credential_query_refused_before_engines(self):
-        from unsloth_mcp_search.web import web_search
+        from websearch_mcp.web import web_search
 
         out = web_search(query="api_key=sk-proj-1234567890abcdef1234567890 python")
         self.assertIn("never sent to search engines", out)
         self.assertNotIn("sk-proj", out)
 
     def test_overlong_query_refused(self):
-        from unsloth_mcp_search.web import web_search
+        from websearch_mcp.web import web_search
 
         self.assertIn("over 2000 characters", web_search(query="x" * 2001))
 
     def test_plain_query_unchanged(self):
-        from unsloth_mcp_search._redaction import _sanitize_public_query
+        from websearch_mcp._redaction import _sanitize_public_query
 
         self.assertEqual(
             _sanitize_public_query("best python framework", credentials_only=True),
@@ -176,7 +176,7 @@ class RedactionTest(unittest.TestCase):
 
 class FakeIpTest(unittest.TestCase):
     def test_public_name_guards(self):
-        from unsloth_mcp_search.web import _is_public_name
+        from websearch_mcp.web import _is_public_name
 
         self.assertTrue(_is_public_name("example.com"))
         self.assertFalse(_is_public_name("localhost"))
@@ -185,7 +185,7 @@ class FakeIpTest(unittest.TestCase):
         self.assertFalse(_is_public_name("intranet"))
 
     def test_fake_ip_literal_still_refused(self):
-        from unsloth_mcp_search.web import _validate_and_resolve_host
+        from websearch_mcp.web import _validate_and_resolve_host
 
         ok, _reason, ips = _validate_and_resolve_host("198.18.0.1", 443)
         self.assertFalse(ok)
@@ -196,7 +196,7 @@ class HtmlWindowTest(unittest.TestCase):
     def test_body_window_past_huge_head(self):
         import io
 
-        from unsloth_mcp_search.web import _read_capped_body
+        from websearch_mcp.web import _read_capped_body
 
         head = b"<html><head><script>" + b"x" * 2_000_000 + b"</script></head>"
         body = head + b"<body><main>real content</main>" + b"y" * 2_000_000 + b"</body></html>"
@@ -212,7 +212,7 @@ class HtmlWindowTest(unittest.TestCase):
 
 class YoutubeTest(unittest.TestCase):
     def test_extract_video_id(self):
-        from unsloth_mcp_search._youtube_transcript import extract_video_id
+        from websearch_mcp._youtube_transcript import extract_video_id
 
         self.assertEqual(
             extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
@@ -223,7 +223,7 @@ class YoutubeTest(unittest.TestCase):
         self.assertIsNone(extract_video_id("https://www.youtube.com/watch?v=short"))
 
     def test_page_summary_fallback(self):
-        from unsloth_mcp_search.web import _youtube_page_summary
+        from websearch_mcp.web import _youtube_page_summary
 
         html = (
             "<html><head><title>Some Talk - YouTube</title>"
@@ -234,9 +234,6 @@ class YoutubeTest(unittest.TestCase):
         self.assertIn("A talk about things.", out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReviewFixesTest(unittest.TestCase):
     def test_pdf_extraction_past_first_window(self):
@@ -245,7 +242,7 @@ class ReviewFixesTest(unittest.TestCase):
         from pypdf import PdfWriter
         from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-        from unsloth_mcp_search.web import _extract_pdf_text
+        from websearch_mcp.web import _extract_pdf_text
 
         writer = PdfWriter()
         for i in range(30):
@@ -274,7 +271,7 @@ class ReviewFixesTest(unittest.TestCase):
     def test_fake_ip_only_behind_proxy_refused_without_optout(self):
         from unittest import mock
 
-        from unsloth_mcp_search import web
+        from websearch_mcp import web
 
         with (
             mock.patch.object(web, "_explicit_proxy_applies", return_value=True),
@@ -288,3 +285,7 @@ class ReviewFixesTest(unittest.TestCase):
             err, _body, _ct = web._fetch_url_raw("https://example.com/")
         self.assertIn("fake-IP", err)
         self.assertIn("WEBSEARCH_MCP_DISABLE_DNS_PINNING", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
