@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 import unittest
 
@@ -26,6 +27,33 @@ class ShimTest(unittest.TestCase):
         self.assertIs(old_web, new_web)  # one governor singleton either way
         self.assertEqual(unsloth_mcp_search.__version__, websearch_mcp.__version__)
         self.assertIs(unsloth_mcp_search.web_search, websearch_mcp.web_search)
+
+    def test_old_package_server_alias_and_attribute(self):
+        import unsloth_mcp_search
+        import unsloth_mcp_search.server as old_server
+        import websearch_mcp.server as new_server
+
+        self.assertIs(old_server, new_server)
+        self.assertIs(unsloth_mcp_search.server, new_server)
+        self.assertIs(old_server.main, new_server.main)
+        # Other submodules are package attributes too.
+        self.assertIs(unsloth_mcp_search.web, sys.modules["websearch_mcp.web"])
+        self.assertIs(
+            unsloth_mcp_search.governor, sys.modules["websearch_mcp.governor"]
+        )
+
+    def test_python_dash_m_old_server_module(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.path.join(REPO, "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "unsloth_mcp_search.server"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_version_matches_pyproject(self):
         with open(os.path.join(REPO, "pyproject.toml")) as fh:

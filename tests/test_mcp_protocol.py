@@ -68,11 +68,22 @@ class McpServer:
         return init
 
     def close(self):
+        # Close every pipe: unclosed TextIOWrappers were the suite's
+        # ResourceWarnings.
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
         self.proc.terminate()
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait(timeout=5)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                stream.close()
 
 
 class HandshakeTest(unittest.TestCase):
@@ -177,6 +188,37 @@ class PingDuringSlowCallTest(unittest.TestCase):
                 )
             finally:
                 server.close()
+
+
+class AdmissionTest(unittest.TestCase):
+    def test_excess_calls_refused_busy_not_queued(self):
+        import asyncio
+        import time
+        from unittest import mock
+
+        from websearch_mcp import server
+
+        def slow(**kwargs):
+            time.sleep(0.6)
+            return "slow result"
+
+        async def run_two():
+            return await asyncio.gather(
+                server.web_search(query="a"),
+                server.web_search(query="b"),
+            )
+
+        server._reset_admission()
+        self.addCleanup(server._reset_admission)
+        with (
+            mock.patch.dict(
+                os.environ, {"WEBSEARCH_MCP_MAX_CONCURRENT_CALLS": "1"}
+            ),
+            mock.patch.object(server, "_web_search", slow),
+        ):
+            results = asyncio.run(run_two())
+        self.assertIn("slow result", results)
+        self.assertTrue(any("busy" in r for r in results), results)
 
 
 if __name__ == "__main__":
