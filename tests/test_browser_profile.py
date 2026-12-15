@@ -18,6 +18,10 @@ PAGE = (200, {"Content-Type": "text/html; charset=utf-8"}, "<html><body>hi</body
 
 
 class HeaderCoherenceTest(unittest.TestCase):
+    def setUp(self):
+        web._reset_sticky_browser_profile()
+        self.addCleanup(web._reset_sticky_browser_profile)
+
     def profile(self, family):
         return next(p for p in web._BROWSER_PROFILES if p["family"] == family)
 
@@ -84,8 +88,62 @@ class HeaderCoherenceTest(unittest.TestCase):
                 self.assertNotIn("zstd", headers["Accept-Encoding"])
 
 
+    def test_accept_differs_per_family(self):
+        with clean_env():
+            accepts = {
+                family: web._fetch_headers("example.com", self.profile(family))[
+                    "Accept"
+                ]
+                for family in ("chrome", "firefox", "safari")
+            }
+        self.assertEqual(len(set(accepts.values())), 3)
+        self.assertIn("image/apng", accepts["chrome"])
+        self.assertIn("image/svg+xml", accepts["firefox"])
+        self.assertNotIn("image/", accepts["safari"])
+
+    def test_sec_fetch_user_only_initial_navigation(self):
+        with clean_env():
+            for family in ("chrome", "firefox"):
+                initial = web._fetch_headers(
+                    "example.com", self.profile(family)
+                )
+                hop = web._fetch_headers(
+                    "example.com",
+                    self.profile(family),
+                    fetch_site="same-origin",
+                    initial_navigation=False,
+                )
+                self.assertEqual(initial["Sec-Fetch-User"], "?1", family)
+                self.assertNotIn("Sec-Fetch-User", hop, family)
+
+    def test_fetch_site_values(self):
+        cases = (
+            ("https://example.com/a", "https://example.com/b", "same-origin"),
+            ("https://example.com/a", "https://sub.example.com/b", "same-site"),
+            ("https://sub.example.com/a", "https://example.com/b", "same-site"),
+            ("http://example.com/a", "https://example.com/b", "same-site"),
+            ("https://example.com/a", "https://other.com/b", "cross-site"),
+            ("https://example.co.uk/a", "https://other.co.uk/b", "cross-site"),
+            ("https://example.co.uk/a", "https://sub.example.co.uk/b", "same-site"),
+        )
+        for prev, new, expected in cases:
+            self.assertEqual(web._fetch_site_value(prev, new), expected, (prev, new))
+
+    def test_invalid_browser_profile_value_fails_closed(self):
+        from websearch_mcp import _env
+
+        _env._warned_invalid_bool.clear()
+        with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE="maybe"):
+            with self.assertLogs("websearch_mcp._env", level="WARNING"):
+                self.assertFalse(web._browser_profile_enabled())
+
+
 class EmittedHeadersTest(unittest.TestCase):
     """Headers as received by a real local HTTP server."""
+
+    def setUp(self):
+        web._reset_sticky_browser_profile()
+        self.addCleanup(web._reset_sticky_browser_profile)
 
     def fetch(self, routes, path="/", env=None, profile=None):
         with LocalServer(routes) as server:
@@ -94,7 +152,7 @@ class EmittedHeadersTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, env or {}):
                     if profile is not None:
                         with mock.patch.object(
-                            web.random, "choice", return_value=profile
+                            web, "_process_browser_profile", return_value=profile
                         ):
                             err, body, _ = web._fetch_url_raw(base + path)
                     else:
@@ -149,6 +207,41 @@ class EmittedHeadersTest(unittest.TestCase):
             requests[0][1]["user-agent"], requests[1][1]["user-agent"]
         )
         self.assertEqual(requests[1][1]["sec-fetch-site"], "same-origin")
+        # Sec-Fetch-User only on the initial navigation.
+        if "sec-fetch-user" in requests[0][1]:
+            self.assertNotIn("sec-fetch-user", requests[1][1])
+
+    def test_profile_sticky_per_process_not_per_fetch(self):
+        chrome = next(p for p in web._BROWSER_PROFILES if p["family"] == "chrome")
+        firefox = next(
+            p for p in web._BROWSER_PROFILES if p["family"] == "firefox"
+        )
+        with LocalServer({"/": PAGE}) as server:
+            with local_fetch(server) as base:
+                with mock.patch.object(
+                    web.random, "choice", side_effect=[chrome, firefox]
+                ) as choice:
+                    web._fetch_url_raw(base + "/")
+                    web._fetch_url_raw(base + "/")
+        self.assertEqual(choice.call_count, 1)  # chosen once per process
+        uas = [headers["user-agent"] for _path, headers in server.requests]
+        self.assertEqual(uas, [chrome["ua"], chrome["ua"]])
+
+    def test_subdomain_redirect_is_same_site(self):
+        with LocalServer({"/": PAGE}) as server:
+            with local_fetch(server) as base:
+                # Redirect example.com -> sub.example.com (same site,
+                # different origin); DNS stub resolves both locally.
+                server._server.routes["/"] = (
+                    302,
+                    {"Location": f"http://sub.example.com:{server.port}/next"},
+                    b"",
+                )
+                server._server.routes["/next"] = PAGE
+                err, body, _ = web._fetch_url_raw(base + "/")
+            requests = server.requests
+        self.assertIsNone(err)
+        self.assertEqual(requests[1][1]["sec-fetch-site"], "same-site")
 
     def test_explicit_api_ua_gets_no_browser_hints(self):
         with LocalServer({"/": PAGE}) as server:

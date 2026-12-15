@@ -62,6 +62,27 @@ class EnvDoubleReadTest(unittest.TestCase):
             with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE=value):
                 self.assertEqual(env_bool(True, "BROWSER_PROFILE"), expected, value)
 
+    def test_empty_new_var_does_not_mask_old(self):
+        with clean_env(
+            WEBSEARCH_MCP_REGION="", UNSLOTH_MCP_REGION="en-us"
+        ):
+            self.assertEqual(env_raw("REGION"), "en-us")
+        with clean_env(WEBSEARCH_MCP_REGION="  ", UNSLOTH_MCP_REGION="en-us"):
+            self.assertEqual(env_raw("REGION"), "en-us")
+        with clean_env(WEBSEARCH_MCP_REGION=""):
+            self.assertEqual(env_raw("REGION"), "")
+
+    def test_bool_invalid_fail_closed_option(self):
+        from websearch_mcp import _env
+
+        _env._warned_invalid_bool.clear()
+        with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE="maybe"):
+            self.assertTrue(env_bool(True, "BROWSER_PROFILE"))  # default kept
+            with self.assertLogs("websearch_mcp._env", level="WARNING"):
+                self.assertFalse(
+                    env_bool(True, "BROWSER_PROFILE", on_invalid=False)
+                )
+
     def test_numeric_clamps(self):
         with clean_env(WEBSEARCH_MCP_X="1e999"):
             self.assertEqual(env_float(6.0, "X", lo=1.0, hi=15.0), 6.0)

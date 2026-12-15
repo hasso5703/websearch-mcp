@@ -207,7 +207,10 @@ _HTML_DOCUMENT_RE = re.compile(r"<(?:!doctype\s+html\b|/?(?:html|head|body)\b)")
 # Versions checked 2026-12 (Chrome 159, Firefox 162, Safari 27.2 stable);
 # refresh roughly yearly or the profile itself becomes the anomaly.
 # Accept-Encoding only names codings this fetcher can decode (gzip/deflate),
-# never br/zstd. One profile is picked per fetch and kept across its
+# never br/zstd -- unlike a real browser, and the transport is HTTP/1.1
+# with a Python/OpenSSL TLS fingerprint, so this is header coherence,
+# not impersonation. One profile is picked per process (sticky: a UA
+# that changes every fetch is itself an anomaly) and kept across
 # redirect hops. API calls (GitHub, Wikipedia) keep their own UA via
 # extra_headers.
 _HONEST_UA = "websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)"
@@ -243,14 +246,103 @@ _BROWSER_PROFILES = (
         "platform": None,
     },
 )
-_BROWSER_ACCEPT = (
-    "text/html,application/xhtml+xml,application/xml;q=0.9,"
-    "image/avif,image/webp,image/apng,*/*;q=0.8"
-)
+# Accept differs per family, as it does in the real browsers.
+_BROWSER_ACCEPT = {
+    "chrome": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/apng,*/*;q=0.8"
+    ),
+    "firefox": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8"
+    ),
+    "safari": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 
 def _browser_profile_enabled() -> bool:
-    return env_bool(True, "BROWSER_PROFILE")
+    # Fail-closed: an unparsable value turns the profile off (honest UA)
+    # with a warning, rather than silently keeping the permissive default.
+    return env_bool(True, "BROWSER_PROFILE", on_invalid=False)
+
+
+_sticky_browser_profile: dict | None = None
+_sticky_browser_profile_lock = threading.Lock()
+
+
+def _process_browser_profile() -> dict:
+    """The one browser profile for this process, chosen on first use."""
+    global _sticky_browser_profile
+    with _sticky_browser_profile_lock:
+        if _sticky_browser_profile is None:
+            _sticky_browser_profile = random.choice(_BROWSER_PROFILES)
+        return _sticky_browser_profile
+
+
+def _reset_sticky_browser_profile() -> None:
+    """Forget the sticky profile (tests; not used in production)."""
+    global _sticky_browser_profile
+    with _sticky_browser_profile_lock:
+        _sticky_browser_profile = None
+
+
+# Common multi-label public suffixes, so example.co.uk and other.co.uk
+# are cross-site while sub.example.co.uk is same-site with example.co.uk.
+# A small approximation of the public suffix list, good enough for a
+# Sec-Fetch-Site header.
+_MULTI_LABEL_SUFFIXES = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+        "co.nz", "com.br", "co.jp", "co.kr", "com.cn", "com.tw", "co.in",
+        "com.mx", "com.ar", "com.co", "co.za", "com.sg", "com.hk", "com.tr",
+        "co.il", "com.pl", "com.ru", "com.ua", "com.vn", "com.ph", "com.my",
+        "com.id", "co.th", "com.eg", "com.ng", "com.pk", "com.bd", "com.pe",
+        "com.ve", "com.cl", "gob.mx", "gov.br", "ac.jp", "or.jp", "ne.jp",
+    }
+)
+
+
+def _registrable_domain(host: str) -> str:
+    host = host.strip("[]").rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+        return host  # IP literal: the address itself is the site
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(labels) <= 2:
+        return host
+    if ".".join(labels[-2:]) in _MULTI_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _fetch_site_value(previous_url: str, new_url: str) -> str:
+    """Sec-Fetch-Site for a redirect/meta-refresh hop.
+
+    same-origin only for identical scheme/host/port; same-site for a
+    shared registrable domain (subdomain hops, http->https upgrade,
+    port change); cross-site otherwise.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        prev, new = urlsplit(previous_url), urlsplit(new_url)
+        prev_port = prev.port or (443 if prev.scheme == "https" else 80)
+        new_port = new.port or (443 if new.scheme == "https" else 80)
+    except ValueError:
+        return "cross-site"
+    if (
+        prev.scheme == new.scheme
+        and (prev.hostname or "") == (new.hostname or "")
+        and prev_port == new_port
+    ):
+        return "same-origin"
+    if _registrable_domain(prev.hostname or "") == _registrable_domain(
+        new.hostname or ""
+    ):
+        return "same-site"
+    return "cross-site"
 
 
 def _fetch_headers(
@@ -259,11 +351,14 @@ def _fetch_headers(
     *,
     accept_encoding: str = "gzip, deflate",
     fetch_site: str = "none",
+    initial_navigation: bool = True,
 ) -> dict:
     """Request headers in browser order for one hop.
 
     ``profile=None`` is the honest-crawler mode: own UA, minimal headers.
-    ``fetch_site`` is the Sec-Fetch-Site value (none/same-origin/cross-site).
+    ``fetch_site`` is the Sec-Fetch-Site value (none/same-origin/
+    same-site/cross-site). ``Sec-Fetch-User`` is sent only on the
+    initial navigation, not on redirect/meta-refresh/retry hops.
     """
     if profile is None:
         return {
@@ -290,16 +385,17 @@ def _fetch_headers(
         headers["sec-ch-ua-platform"] = profile["platform"]
         headers["Upgrade-Insecure-Requests"] = "1"
         headers["User-Agent"] = profile["ua"]
-        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Accept"] = _BROWSER_ACCEPT[family]
         headers["Sec-Fetch-Site"] = fetch_site
         headers["Sec-Fetch-Mode"] = "navigate"
-        headers["Sec-Fetch-User"] = "?1"
+        if initial_navigation:
+            headers["Sec-Fetch-User"] = "?1"
         headers["Sec-Fetch-Dest"] = "document"
         headers["Accept-Encoding"] = accept_encoding
         headers["Accept-Language"] = accept_language
     elif family == "firefox":
         headers["User-Agent"] = profile["ua"]
-        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Accept"] = _BROWSER_ACCEPT[family]
         headers["Accept-Language"] = accept_language
         headers["Accept-Encoding"] = accept_encoding
         headers["Connection"] = "keep-alive"
@@ -307,10 +403,11 @@ def _fetch_headers(
         headers["Sec-Fetch-Dest"] = "document"
         headers["Sec-Fetch-Mode"] = "navigate"
         headers["Sec-Fetch-Site"] = fetch_site
-        headers["Sec-Fetch-User"] = "?1"
+        if initial_navigation:
+            headers["Sec-Fetch-User"] = "?1"
     else:  # safari
         headers["User-Agent"] = profile["ua"]
-        headers["Accept"] = _BROWSER_ACCEPT
+        headers["Accept"] = _BROWSER_ACCEPT[family]
         headers["Accept-Language"] = accept_language
         headers["Accept-Encoding"] = accept_encoding
         headers["Connection"] = "keep-alive"
@@ -1902,13 +1999,14 @@ def _fetch_url_raw(
         max_bytes = _MAX_FETCH_BYTES
         current_url = url
         current_host = canonical_host
-        profile = random.choice(_BROWSER_PROFILES) if _browser_profile_enabled() else None
+        profile = _process_browser_profile() if _browser_profile_enabled() else None
         # Separate budgets: HTTP redirects, meta-refresh hops, and the one
         # identity retry for an undecodable Content-Encoding.
         redirect_hops = 0
         meta_hops = 0
         identity_retry = False
         fetch_site = "none"
+        initial_navigation = True
 
         while True:
             budget_error = _fetch_budget_exceeded(deadline)
@@ -2000,7 +2098,9 @@ def _fetch_url_raw(
                 effective_profile,
                 accept_encoding="identity" if identity_retry else "gzip, deflate",
                 fetch_site=fetch_site,
+                initial_navigation=initial_navigation,
             )
+            initial_navigation = False
             if extra_headers:
                 headers.update(extra_headers)
             req = urllib.request.Request(request_url, headers=headers)
@@ -2037,7 +2137,7 @@ def _fetch_url_raw(
                         "",
                         "",
                     )
-                fetch_site = "same-origin" if redirect_host == current_host else "cross-site"
+                fetch_site = _fetch_site_value(current_url, target_url)
                 current_url, current_host = target_url, redirect_host
                 continue
 
@@ -2142,7 +2242,7 @@ def _fetch_url_raw(
                     "",
                     "",
                 )
-            fetch_site = "same-origin" if refresh_host == current_host else "cross-site"
+            fetch_site = _fetch_site_value(current_url, refresh_url)
             current_url, current_host = refresh_url, refresh_host
 
         is_pdf = declared_pdf or _has_pdf_magic(raw_bytes)
@@ -2576,7 +2676,9 @@ def fetch_page_text(
         "doc",
         url,
         max_chars,
-        _browser_profile_enabled(),
+        _process_browser_profile()["family"]
+        if _browser_profile_enabled()
+        else "off",
         env_str("fr-FR,fr;q=0.9,en;q=0.8", "ACCEPT_LANGUAGE"),
         env_str("fr,en", "YOUTUBE_LANG"),
         env_raw("PROXY") or "",

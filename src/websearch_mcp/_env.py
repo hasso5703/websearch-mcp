@@ -10,8 +10,12 @@ disable a bound.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
+
+logger = logging.getLogger(__name__)
+_warned_invalid_bool: set[str] = set()
 
 _PREFIXES = ("WEBSEARCH_MCP_", "UNSLOTH_MCP_")
 
@@ -21,14 +25,22 @@ def env_raw(*suffixes: str) -> str | None:
 
     Several suffixes may be given for settings that gained a shorter alias;
     the new prefix wins over the old one, and earlier suffixes win over
-    later ones within a prefix.
+    later ones within a prefix. An empty new variable does not mask a
+    set old one (a blanked-out line in a client config must not silently
+    drop the working legacy setting); empty only wins when nothing
+    non-empty is set anywhere.
     """
+    first_empty: str | None = None
     for prefix in _PREFIXES:
         for suffix in suffixes:
             value = os.environ.get(prefix + suffix)
-            if value is not None:
+            if value is None:
+                continue
+            if value.strip():
                 return value
-    return None
+            if first_empty is None:
+                first_empty = value
+    return first_empty
 
 
 def env_str(default: str, *suffixes: str) -> str:
@@ -36,7 +48,12 @@ def env_str(default: str, *suffixes: str) -> str:
     return default if value is None else value
 
 
-def env_bool(default: bool, *suffixes: str) -> bool:
+def env_bool(
+    default: bool, *suffixes: str, on_invalid: bool | None = None
+) -> bool:
+    """Boolean setting. Garbage keeps ``default`` unless ``on_invalid``
+    is given, in which case it wins (fail-closed for settings whose
+    default is the permissive value) and a warning is logged once."""
     value = env_raw(*suffixes)
     if value is None:
         return default
@@ -45,6 +62,16 @@ def env_bool(default: bool, *suffixes: str) -> bool:
         return True
     if lowered in ("0", "false", "no", "off", ""):
         return False
+    if on_invalid is not None:
+        key = "/".join(suffixes)
+        if key not in _warned_invalid_bool:
+            _warned_invalid_bool.add(key)
+            logger.warning(
+                "invalid boolean for %s; using %s (fail-closed)",
+                "WEBSEARCH_MCP_" + suffixes[0],
+                on_invalid,
+            )
+        return on_invalid
     return default
 
 
