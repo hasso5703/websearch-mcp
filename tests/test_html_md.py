@@ -6,6 +6,7 @@ from __future__ import annotations
 import time
 import unittest
 
+from websearch_mcp import web
 from websearch_mcp._html_to_md import html_to_markdown
 
 BASE = "https://example.com/dir/page.html"
@@ -130,6 +131,94 @@ class PerfTest(unittest.TestCase):
             out = html_to_markdown(doc)
             self.assertLess(time.monotonic() - started, 3.0)
             self.assertIn("deep", out)
+
+
+class FallbackPerfTest(unittest.TestCase):
+    """_fallback_text was quadratic on unclosed script/style tags."""
+
+    def test_unclosed_skip_tags_linear(self):
+        for doc in (
+            "<script>" + "x" * 500_000,
+            "<script>" * 60_000,
+            "<style>" * 60_000 + "body{}",
+            "<noscript>" + "y" * 500_000,
+            "<div " * 100_000,
+            "<p>text</p>" * 40_000,
+        ):
+            started = time.monotonic()
+            out = web._fallback_text(doc)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0, f"{len(doc)} chars took {elapsed:.2f}s")
+            self.assertNotIn("x" * 100, out)
+
+    def test_fallback_strips_skip_contents_keeps_text(self):
+        out = web._fallback_text(
+            "<p>hi &amp; bye</p><script>evil()</script>"
+            "<style>.x{}</style><noscript>no</noscript><p>end</p>"
+        )
+        self.assertIn("hi & bye", out)
+        self.assertIn("end", out)
+        self.assertNotIn("evil", out)
+        self.assertNotIn(".x{}", out)
+        self.assertNotIn("no", out.splitlines())
+
+    def test_truncate_huge_head_unclosed_title_bounded(self):
+        doc = (
+            "<html><head><base href='https://cdn.example.com/'>"
+            "<title>Real Title</title>" + "<script>" + "x" * 400_000
+            + "</script></head><body>CONTENT</body></html>"
+        )
+        started = time.monotonic()
+        out = web._truncate_huge_head(doc)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("cdn.example.com", out)
+        self.assertIn("Real Title", out)
+        self.assertIn("CONTENT", out)
+        self.assertLess(len(out), 10_000)
+        unclosed = (
+            "<html><head>" + "<title " + "x" * 400_000
+            + "</head><body>CONTENT</body></html>"
+        )
+        started = time.monotonic()
+        out = web._truncate_huge_head(unclosed)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("CONTENT", out)
+
+
+class ConversionBoundTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = web._convert_semaphore
+
+    def tearDown(self):
+        web._convert_semaphore = self._saved
+
+    def test_semaphore_caps_abandoned_conversion_threads(self):
+        import threading
+
+        web._convert_semaphore = threading.BoundedSemaphore(1)
+        release = threading.Event()
+        ok, _ = web._run_bounded(
+            lambda: release.wait(5), time.monotonic() + 0.2
+        )
+        self.assertFalse(ok)  # abandoned at deadline
+        # Slot still held by the abandoned worker: next conversion is
+        # refused within its budget instead of spawning another thread.
+        called = []
+        started = time.monotonic()
+        ok, _ = web._run_bounded(
+            lambda: called.append(1), time.monotonic() + 0.2
+        )
+        self.assertFalse(ok)
+        self.assertEqual(called, [])
+        self.assertLess(time.monotonic() - started, 1.0)
+        release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            ok, value = web._run_bounded(lambda: "done", time.monotonic() + 1)
+            if ok:
+                break
+            time.sleep(0.05)
+        self.assertEqual((ok, value), (True, "done"))
 
 
 if __name__ == "__main__":

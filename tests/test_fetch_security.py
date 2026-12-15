@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import io
 import os
 import socket
+import time
 import sys
 import unittest
 from unittest import mock
@@ -344,6 +346,23 @@ class FetchRobustnessTest(unittest.TestCase):
             [(200, {"Content-Type": "application/zip"}, b"PK\x03\x04" + b"\x00" * 64)]
         )
         self.assertIn("non-text content", err)
+
+
+class HttpErrorDeadlineTest(unittest.TestCase):
+    def test_error_detail_read_bounded_by_deadline(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        body = io.BytesIO(b"<html><body>detail token=FAKESECRETVALUE123</body></html>")
+        error = HTTPError(
+            "https://example.com/", 500, "Server Error", Message(), body
+        )
+        # Deadline already passed: the detail body is not even read.
+        message = web._http_error_message(error, deadline=time.monotonic() - 1)
+        self.assertIn("HTTP 500", message)
+        self.assertNotIn("detail", message)
+        self.assertEqual(body.tell(), 0)
+        error.close()
 
 
 class CharsetTest(unittest.TestCase):

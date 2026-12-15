@@ -1691,8 +1691,13 @@ def _is_bot_check(status: int, headers) -> bool:
         return headers.get("cf-cache-status") is None
     return "akamaighost" in server
 
-def _http_error_message(error) -> str:
-    """HTTP error line with bounded, scrubbed server detail and Retry-After."""
+def _http_error_message(error, deadline: float | None = None) -> str:
+    """HTTP error line with bounded, scrubbed server detail and Retry-After.
+
+    The detail read is bounded by ``deadline`` as well as by size: a
+    server that dribbles its error body cannot stretch the fetch past
+    its budget just to explain the failure.
+    """
     from html import unescape
 
     from ._redaction import scrub_message
@@ -1705,10 +1710,21 @@ def _http_error_message(error) -> str:
     if retry_after:
         message += f" Retry-After: {scrub_message(str(retry_after), 64)}."
     detail = ""
-    try:
-        raw = error.read(8192) or b""
-    except Exception:
-        raw = b""
+    raw = b""
+    if deadline is None or time.monotonic() < deadline:
+        # Tighten the socket timeout toward the deadline, like the body
+        # reader does, so one read cannot block past the budget.
+        fp = getattr(error, "fp", None)
+        sock = getattr(getattr(getattr(fp, "fp", fp), "raw", None), "_sock", None)
+        if sock is not None and deadline is not None:
+            try:
+                sock.settimeout(max(0.01, deadline - time.monotonic()))
+            except Exception:
+                pass
+        try:
+            raw = error.read(8192) or b""
+        except Exception:
+            raw = b""
     if raw:
         label = None
         try:
@@ -1718,8 +1734,7 @@ def _http_error_message(error) -> str:
         codec = _whatwg_codec(label.encode("latin-1", "ignore")) if label else None
         text = raw.decode(codec or "utf-8", "replace")
         if "<" in text:
-            text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
-            text = unescape(re.sub(r"<[^>]+>", " ", text))
+            text = unescape(_strip_html_linear(text, skip_tags=("script", "style")))
         detail = scrub_message(text, 300)
     if detail:
         message += f" Server said: {detail}"
@@ -1883,7 +1898,7 @@ def _fetch_url_raw(
                 if e.code not in (301, 302, 303, 307, 308):
                     if meta_out is not None:
                         meta_out["bot_check"] = _is_bot_check(e.code, e.headers)
-                    message = _http_error_message(e)
+                    message = _http_error_message(e, deadline)
                     _close_quietly(e)
                     return message, "", ""
                 location = e.headers.get("Location")
@@ -2123,7 +2138,7 @@ def _fetch_url_raw(
 
         return None, raw_html, content_type
     except _HTTPError as e:
-        message = _http_error_message(e)
+        message = _http_error_message(e, deadline)
         _close_quietly(e)
         return message, "", ""
     except Exception as e:
@@ -2175,20 +2190,48 @@ def _truncate_page_text(text: str, max_chars: int, start: int = 0) -> str:
     return window[:max_chars] + _PAGE_READ_ON_NOTICE.format(len(text), start + max_chars)
 
 
+# Global cap on conversion/PDF worker threads, including abandoned ones:
+# a conversion that times out keeps its slot until it really finishes,
+# so repeated pathological pages cannot pile up unbounded threads.
+_convert_semaphore: threading.BoundedSemaphore | None = None
+_convert_semaphore_lock = threading.Lock()
+
+
+def _get_convert_semaphore() -> threading.BoundedSemaphore:
+    global _convert_semaphore
+    with _convert_semaphore_lock:
+        if _convert_semaphore is None:
+            _convert_semaphore = threading.BoundedSemaphore(
+                env_int(8, "CONVERT_MAX_INFLIGHT", lo=1, hi=64)
+            )
+        return _convert_semaphore
+
+
 def _run_bounded(fn, deadline: float | None):
     """Run ``fn`` on a daemon thread under a conversion time budget.
 
     Returns ``(True, value)``, ``(True, None)`` when ``fn`` raised, or
     ``(False, None)`` when the budget ran out (the thread is abandoned; it
-    is a daemon and its result is discarded). The budget is
-    WEBSEARCH_MCP_CONVERT_TIMEOUT_S (default 10s), further capped by the
-    fetch deadline so conversion cannot outlive the call.
+    is a daemon and its result is discarded) or when the global
+    conversion-thread cap is saturated by abandoned workers. The budget
+    is WEBSEARCH_MCP_CONVERT_TIMEOUT_S (default 10s), further capped by
+    the fetch deadline so conversion cannot outlive the call. The
+    semaphore slot is released by the worker when it really finishes,
+    never by the abandoning caller.
     """
     cap = env_float(10.0, "CONVERT_TIMEOUT_S", lo=1.0, hi=30.0)
     if deadline is not None:
         cap = min(cap, deadline - time.monotonic())
     if cap <= 0:
         return False, None
+    semaphore = _get_convert_semaphore()
+    if not semaphore.acquire(timeout=cap):
+        return False, None
+    if deadline is not None:
+        cap = min(cap, deadline - time.monotonic())
+        if cap <= 0:
+            semaphore.release()
+            return False, None
     box: dict = {}
 
     def worker() -> None:
@@ -2196,9 +2239,15 @@ def _run_bounded(fn, deadline: float | None):
             box["value"] = fn()
         except BaseException:  # noqa: BLE001 - reported as None, never raised
             box["value"] = None
+        finally:
+            semaphore.release()
 
     thread = threading.Thread(target=worker, name="web-convert", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        semaphore.release()
+        raise
     thread.join(cap)
     if thread.is_alive():
         return False, None
@@ -2206,8 +2255,9 @@ def _run_bounded(fn, deadline: float | None):
 
 
 _HEAD_END_RE = re.compile(r"</head\s*>|<body[\s>]", re.IGNORECASE)
-_BASE_TAG_RE = re.compile(r"<base\b[^>]*>", re.IGNORECASE)
-_TITLE_TAG_RE = re.compile(r"<title\b[^>]*>.*?</title\s*>", re.IGNORECASE | re.DOTALL)
+_BASE_OPEN_RE = re.compile(r"<base\b", re.IGNORECASE)
+_TITLE_OPEN_RE = re.compile(r"<title\b", re.IGNORECASE)
+_TITLE_CLOSE_RE = re.compile(r"</title\s*>", re.IGNORECASE)
 
 
 def _truncate_huge_head(body: str) -> str:
@@ -2215,7 +2265,9 @@ def _truncate_huge_head(body: str) -> str:
 
     Head content is skipped by the converter anyway; scanning megabytes of
     inline scripts/styles only burns the conversion budget. The body and
-    the base URL (for relative links) are preserved exactly.
+    the base URL (for relative links) are preserved exactly. All scans
+    are linear / window-bounded: no ``.*?`` regex over the whole head,
+    which unclosed tags turned quadratic.
     """
     if len(body) <= 262144:
         return body
@@ -2223,26 +2275,108 @@ def _truncate_huge_head(body: str) -> str:
     if match is None or match.start() <= 262144:
         return body
     head = body[: match.start()]
-    base = _BASE_TAG_RE.search(head)
-    title = _TITLE_TAG_RE.search(head)
-    kept = (base.group(0) if base else "") + (title.group(0) if title else "")
+    kept = ""
+    base = _BASE_OPEN_RE.search(head)
+    if base is not None:
+        end = head.find(">", base.start(), base.start() + 16384)
+        if end != -1:
+            kept += head[base.start() : end + 1]
+    title = _TITLE_OPEN_RE.search(head)
+    if title is not None:
+        open_end = head.find(">", title.start(), title.start() + 16384)
+        if open_end != -1:
+            close = _TITLE_CLOSE_RE.search(head, open_end + 1, open_end + 8192)
+            if close is not None:
+                kept += head[title.start() : close.end()]
+            else:
+                # Unclosed / absurdly long title: keep a bounded slice.
+                kept += head[title.start() : open_end + 1]
+                kept += head[open_end + 1 : open_end + 4096].split("<", 1)[0]
+                kept += "</title>"
     rest = body[match.start() :] if match.group(0).lower().startswith("<body") else body[match.end() :]
     return f"<html><head>{kept}</head>{rest}"
 
 
+def _strip_html_linear(
+    body: str, skip_tags: tuple[str, ...] = ("script", "style", "noscript")
+) -> str:
+    """Strip tags (and skip-tag contents) in one linear scan.
+
+    The old regex (``<script\\b.*?</script>``) was quadratic on unclosed
+    tags: every unclosed ``<script>`` rescanned to end-of-input, so
+    512 KB of them took minutes, outside any deadline. Here each
+    character is visited a bounded number of times: tag ends and
+    skip-tag closers are found with ``str.find``/literal search from
+    the current position only, and an unclosed skip tag drops the rest
+    in one step.
+    """
+    out: list[str] = []
+    pos = 0
+    length = len(body)
+    skip = frozenset(skip_tags)
+    closers = {
+        name: re.compile(r"</" + name + r"\s*>", re.IGNORECASE) for name in skip
+    }
+    while pos < length:
+        lt = body.find("<", pos)
+        if lt == -1:
+            out.append(body[pos:])
+            break
+        out.append(body[pos:lt])
+        if body.startswith("<!--", lt):
+            end = body.find("-->", lt + 4)
+            if end == -1:
+                break  # unclosed comment: drop the rest
+            out.append("\n")
+            pos = end + 3
+            continue
+        gt = body.find(">", lt + 1)
+        if gt == -1:
+            # Unclosed tag at end of input: literal text, kept as-is.
+            out.append(body[lt:])
+            break
+        # Tag name: optional whitespace/slash, then alphanumerics.
+        i = lt + 1
+        while i < gt and body[i] in " \t\r\n":
+            i += 1
+        closing = i < gt and body[i] == "/"
+        if closing:
+            i += 1
+            while i < gt and body[i] in " \t\r\n":
+                i += 1
+        name_start = i
+        while i < gt and body[i].isalnum():
+            i += 1
+        name = body[name_start:i].lower()
+        self_closing = gt > lt + 1 and body[gt - 1] == "/"
+        if name in skip and not closing and not self_closing:
+            close = closers[name].search(body, gt + 1)
+            if close is None:
+                break  # unclosed script/style: its content is not text
+            out.append(" ")
+            pos = close.end()
+            continue
+        out.append("\n")
+        pos = gt + 1
+    return "".join(out)
+
+
 def _fallback_text(body: str) -> str:
-    """Cheap tag-strip when real conversion times out or fails."""
+    """Cheap tag-strip when real conversion times out or fails (linear)."""
     from html import unescape
 
-    text = body[:512 * 1024]
-    text = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", text)
-    text = unescape(re.sub(r"<[^>]+>", "\n", text))
+    text = unescape(_strip_html_linear(body[: 512 * 1024]))
     lines = [" ".join(line.split()) for line in text.split("\n")]
     return "\n".join(line for line in lines if line)[:200000]
 
 
 def _convert_html(body: str, url: str, max_chars: int, deadline):
-    """HTML→Markdown under the conversion budget; (text, site_links)."""
+    """HTML→Markdown under the conversion budget.
+
+    Returns ``(text, site_links, used_fallback)``. The fallback tag-strip
+    runs under the same deadline/semaphore bounds as conversion itself,
+    never as an unbounded regex on the caller's thread.
+    """
     from ._html_to_md import SiteLinks, html_to_markdown
 
     site_links = SiteLinks(url)
@@ -2258,8 +2392,9 @@ def _convert_html(body: str, url: str, max_chars: int, deadline):
     )
     if not ok or text is None:
         logger.debug("html_to_markdown timed out or failed; using fallback text")
-        return _fallback_text(body), None
-    return text, site_links
+        ok, fallback = _run_bounded(lambda: _fallback_text(body), deadline)
+        return (fallback if ok and fallback else ""), None, True
+    return text, site_links, False
 
 
 # Fetch admission: bounded concurrent fetches process-wide (env
@@ -2394,7 +2529,7 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
         if err is None and body.strip():
             readme_body = body
             if _looks_like_html_document(body):
-                converted, _links = _convert_html(body, url, max_chars, deadline)
+                converted, _links, _fallback = _convert_html(body, url, max_chars, deadline)
                 readme_body = converted if converted.strip() else body
             if readme_body.strip():
                 # Never re-emit the original URL verbatim (query/userinfo).
@@ -2449,7 +2584,7 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
         full = body.strip() + incomplete_note
         return full, None, _is_fetch_cacheable(full)
 
-    text, site_links = _convert_html(body, url, max_chars, deadline)
+    text, site_links, _used_fallback = _convert_html(body, url, max_chars, deadline)
     if not text.strip():
         try:
             summary = _youtube_page_summary(url, body)
