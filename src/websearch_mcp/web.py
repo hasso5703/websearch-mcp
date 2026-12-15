@@ -204,6 +204,8 @@ _HTML_DOCUMENT_RE = re.compile(r"<(?:!doctype\s+html\b|/?(?:html|head|body)\b)")
 # browser identity by default (WEBSEARCH_MCP_BROWSER_PROFILE=off for an
 # honest crawler UA with minimal headers). This is compatibility, not
 # evasion: no CAPTCHA solving, no login, no paywall or robots bypass.
+# Versions checked 2026-12 (Chrome 159, Firefox 162, Safari 27.2 stable);
+# refresh roughly yearly or the profile itself becomes the anomaly.
 # Accept-Encoding only names codings this fetcher can decode (gzip/deflate),
 # never br/zstd. One profile is picked per fetch and kept across its
 # redirect hops. API calls (GitHub, Wikipedia) keep their own UA via
@@ -211,32 +213,32 @@ _HTML_DOCUMENT_RE = re.compile(r"<(?:!doctype\s+html\b|/?(?:html|head|body)\b)")
 _HONEST_UA = "websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)"
 _BROWSER_PROFILES = (
     {
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         "family": "chrome",
         "platform": '"Windows"',
     },
     {
-        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         "family": "chrome",
         "platform": '"macOS"',
     },
     {
-        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         "family": "chrome",
         "platform": '"Linux"',
     },
     {
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
         "family": "firefox",
         "platform": None,
     },
     {
-        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0",
         "family": "firefox",
         "platform": None,
     },
     {
-        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
         "family": "safari",
         "platform": None,
     },
@@ -282,7 +284,7 @@ def _fetch_headers(
     if family == "chrome":
         headers["Connection"] = "keep-alive"
         headers["sec-ch-ua"] = (
-            '"Chromium";v="140", "Google Chrome";v="140", "Not?A_Brand";v="24"'
+            '"Chromium";v="159", "Google Chrome";v="159", "Not?A_Brand";v="24"'
         )
         headers["sec-ch-ua-mobile"] = "?0"
         headers["sec-ch-ua-platform"] = profile["platform"]
@@ -2502,7 +2504,7 @@ def _search_connect_timeout(timeout) -> float:
 class _PrimpWithConnectTimeout:
     """``primp`` as ddgs's ``http_client`` sees it, with a connect timeout on every ``Client``."""
 
-    _unsloth_connect_timeout = True
+    _websearch_connect_timeout = True
 
     def __init__(self, module):
         self._module = module
@@ -2572,7 +2574,7 @@ def _install_ddgs_connect_timeout() -> None:
 
         from ddgs import ddgs as ddgs_module, http_client
         with _DDGS_CONNECT_TIMEOUT_LOCK:
-            if not getattr(http_client.primp, "_unsloth_connect_timeout", False):
+            if not getattr(http_client.primp, "_websearch_connect_timeout", False):
                 http_client.primp = _PrimpWithConnectTimeout(http_client.primp)
             if getattr(ddgs_module, "wait", None) is concurrent.futures.wait:
                 ddgs_module.wait = _ddgs_wait_recording
@@ -2581,7 +2583,7 @@ def _install_ddgs_connect_timeout() -> None:
             except ImportError:
                 return
             cls = getattr(http_client2, "HttpClient2", None)
-            if cls is None or cls.__dict__.get("_unsloth_connect_timeout"):
+            if cls is None or cls.__dict__.get("_websearch_connect_timeout"):
                 return
             orig_init = cls.__init__
 
@@ -2599,7 +2601,7 @@ def _install_ddgs_connect_timeout() -> None:
                 )
 
             cls.__init__ = __init__
-            cls._unsloth_connect_timeout = True
+            cls._websearch_connect_timeout = True
     except Exception:  # noqa: BLE001 - a hardening layer, never a reason to fail a search
         logger.debug("ddgs connect timeout not installed", exc_info = True)
 
@@ -2774,7 +2776,7 @@ def _install_ddgs_http1_retry() -> None:
 
         with _DDGS_HTTP1_RETRY_LOCK:
             for cls, wrap, follow_redirects in targets:
-                if cls.__dict__.get("_unsloth_http1_retry"):
+                if cls.__dict__.get("_websearch_http1_retry"):
                     continue
                 _wrap_ddgs_client(
                     cls, wrap, follow_redirects, inspect.signature(cls.__init__), DDGSException
@@ -2794,7 +2796,7 @@ def _wrap_ddgs_client(cls, wrap, follow_redirects, signature, ddgs_exception) ->
             bound.apply_defaults()
             config = dict(bound.arguments)
             config.pop("self", None)  # no client -> config -> client cycle
-            self._unsloth_http1_config = config
+            self._websearch_http1_config = config
         except TypeError:
             pass
 
@@ -2804,7 +2806,7 @@ def _wrap_ddgs_client(cls, wrap, follow_redirects, signature, ddgs_exception) ->
         try:
             return orig_request(self, *args, **kwargs)
         except Exception as exc:
-            config = getattr(self, "_unsloth_http1_config", None)
+            config = getattr(self, "_websearch_http1_config", None)
             dns_servfail = _is_ddgs_servfail(exc)
             if config is None or not (dns_servfail or _is_connection_reset(exc)):
                 raise
@@ -2842,7 +2844,7 @@ def _wrap_ddgs_client(cls, wrap, follow_redirects, signature, ddgs_exception) ->
                 ) from retry_exc
 
     cls.__init__, cls.request = __init__, request
-    cls._unsloth_http1_retry = True
+    cls._websearch_http1_retry = True
 
 
 def _wikipedia_search(query, max_results, timeout, deadline):
