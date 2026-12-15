@@ -111,6 +111,30 @@ class DocumentCachePolicyTest(unittest.TestCase):
         # Degraded TTL (120s default), nowhere near the full 600s.
         self.assertLess(max(expiries) - before, governor.degraded_ttl_s + 30)
 
+    def test_fallback_conversion_cached_degraded_ttl_only(self):
+        url = unique_url()
+        keys_before = set(governor._cache)
+        before = time.monotonic()
+        fallback_text = "fallback text " * 100
+        with (
+            clean_env(),
+            fake_transport([(200, {"Content-Type": "text/html"}, "<html>x</html>")]),
+            mock.patch.object(
+                web,
+                "_convert_html",
+                return_value=(fallback_text, None, True),
+            ),
+        ):
+            out = web.fetch_page_text(url)
+        self.assertIn("fallback text", out)
+        expiries = [
+            exp
+            for key, (exp, _t, _s) in governor._cache.items()
+            if key not in keys_before
+        ]
+        self.assertTrue(expiries)
+        self.assertLess(max(expiries) - before, governor.degraded_ttl_s + 30)
+
     def test_long_error_not_cached(self):
         url = unique_url()
         long_error = "Failed to fetch URL: HTTP 500. " + "detail " * 200

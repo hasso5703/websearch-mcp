@@ -394,6 +394,39 @@ class FetchRobustnessTest(unittest.TestCase):
         self.assertIn("non-text content", err)
 
 
+class ExplicitProxyTest(unittest.TestCase):
+    def test_explicit_proxy_routed_via_proxy_handler(self):
+        captured = {}
+        with clean_env(), fake_transport(
+            [(200, HTML, "<html><body>via proxy</body></html>")]
+        ) as opener:
+            real_build = web.urllib.request.build_opener
+
+            def capturing_build(*handlers):
+                captured["handlers"] = handlers
+                return opener
+
+            with mock.patch.object(
+                web.urllib.request, "build_opener", capturing_build
+            ):
+                err, body, _ = web._fetch_url_raw(
+                    "https://example.com/",
+                    proxy="http://proxy.local:3128",
+                )
+        self.assertIsNone(err)
+        self.assertIn("via proxy", body)
+        proxy_handlers = [
+            h
+            for h in captured["handlers"]
+            if isinstance(h, web.urllib.request.ProxyHandler)
+        ]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(
+            proxy_handlers[0].proxies,
+            {"http": "http://proxy.local:3128", "https": "http://proxy.local:3128"},
+        )
+
+
 class HttpErrorDeadlineTest(unittest.TestCase):
     def test_error_detail_read_bounded_by_deadline(self):
         from email.message import Message

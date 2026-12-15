@@ -239,6 +239,27 @@ class DeadlineAndBusyTest(unittest.TestCase):
         leader.join(5)
         self.assertIn("too slowly", leader_out[0])
 
+    def test_follower_of_abandoned_flight_times_out_without_relaunch(self):
+        g = make(budget_s=0.3, max_inflight=1)
+        calls = []
+
+        def runner():
+            calls.append(1)
+            time.sleep(1.5)
+            return gov.OK, "very late"
+
+        leader = threading.Thread(
+            target=lambda: g.run_search(runner, "same"), daemon=True
+        )
+        leader.start()
+        time.sleep(0.4)  # leader abandoned; flight kept
+        started = time.monotonic()
+        out = g.run_search(runner, "same")
+        self.assertIn("too slowly", out)  # follower's own clean timeout
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(len(calls), 1)  # never relaunched
+        leader.join(5)
+
     def test_late_success_warms_cache(self):
         g = make(budget_s=0.2)
         out = g.run_search(lambda: (time.sleep(0.5), (gov.OK, "late"))[1], "q")
