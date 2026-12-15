@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import types
 import unittest
@@ -81,6 +82,39 @@ class BreakerTest(unittest.TestCase):
         b.record("brave", "ok", 200, now=now)
         snap = b.snapshot("brave")
         self.assertEqual((snap["open_until"], snap["level"]), (0.0, 0))
+
+
+    def test_stale_ok_does_not_clear_fresh_circuit(self):
+        b = CircuitBreaker()
+        now = 1000.0
+        stale = b.try_acquire("brave", now=now)  # slow call starts first
+        fresh = b.try_acquire("brave", now=now + 1)  # newer call supersedes
+        b.record("brave", "throttled", 429, now=now + 2, token=fresh)
+        self.assertFalse(b.try_acquire("brave", now=now + 3))
+        # The slow call finally succeeds: its token is stale, the circuit
+        # the fresh call opened must stay open.
+        b.record("brave", "ok", 200, now=now + 4, token=stale)
+        self.assertFalse(b.try_acquire("brave", now=now + 5))
+        self.assertAlmostEqual(b.snapshot("brave")["open_until"], now + 602)
+
+    def test_stale_failure_does_not_reopen_closed_circuit(self):
+        b = CircuitBreaker()
+        now = 1000.0
+        stale = b.try_acquire("brave", now=now)
+        fresh = b.try_acquire("brave", now=now + 1)
+        b.record("brave", "ok", 200, now=now + 2, token=fresh)
+        b.record("brave", "throttled", 429, now=now + 3, token=stale)
+        self.assertIsNotNone(b.try_acquire("brave", now=now + 4))
+
+    def test_probe_release_frees_half_open_slot(self):
+        b = CircuitBreaker()
+        now = 1000.0
+        b.record("brave", "throttled", 429, now=now)
+        probe = b.try_acquire("brave", now=now + 601)
+        self.assertIsNotNone(probe)
+        self.assertIsNone(b.try_acquire("brave", now=now + 601))
+        b.release("brave", probe)  # submit failed: probe must not leak
+        self.assertIsNotNone(b.try_acquire("brave", now=now + 602))
 
 
 class OrchestrateTest(unittest.TestCase):
@@ -191,6 +225,104 @@ class OrchestrateTest(unittest.TestCase):
         )
         self.assertEqual(calls, ["b"])
         self.assertEqual(len(found), 3)  # deduped by href
+
+
+    def test_stops_hedging_after_two_empty_sweeps(self):
+        calls = []
+
+        def engine(name, timeout):
+            calls.append(name)
+            return [], "empty", 200
+
+        (found, kinds, tried), _ = self.run_orch(
+            ["a", "b", "c", "d", "e"], engine
+        )
+        self.assertEqual(found, [])
+        self.assertEqual(tried, 2)  # c/d/e never launched
+        self.assertEqual(calls, ["a", "b"])
+        self.assertEqual(kinds, ["empty", "empty"])
+
+    def test_deadline_before_acquire_does_not_leak_probe(self):
+        breaker = CircuitBreaker()
+        breaker.record("a", "throttled", 429, now=time.monotonic() - 1000)
+        # Cooldown over: "a" is half-open. A deadline already passed must
+        # not claim (and leak) its probe.
+        found, kinds, tried = orchestrate(
+            ["a"],
+            lambda name, timeout: (results(5), None, 200),
+            deadline=time.monotonic() - 1,
+            engine_timeout_s=1.0,
+            is_wikipedia=is_wiki,
+            breaker=breaker,
+        )
+        self.assertEqual((found, tried), ([], 0))
+        self.assertFalse(breaker.snapshot("a")["probe_out"])
+        self.assertIsNotNone(breaker.try_acquire("a"))
+
+    def test_submit_failure_releases_probe(self):
+        breaker = CircuitBreaker()
+        breaker.record("a", "throttled", 429, now=time.monotonic() - 1000)
+        semaphore = threading.BoundedSemaphore(1)
+        with mock.patch(
+            "websearch_mcp._search.ThreadPoolExecutor"
+        ) as executor_cls:
+            executor_cls.return_value.submit.side_effect = RuntimeError("down")
+            with self.assertRaises(RuntimeError):
+                orchestrate(
+                    ["a"],
+                    lambda name, timeout: (results(5), None, 200),
+                    deadline=time.monotonic() + 5,
+                    engine_timeout_s=1.0,
+                    is_wikipedia=is_wiki,
+                    breaker=breaker,
+                    engine_semaphore=semaphore,
+                )
+        self.assertFalse(breaker.snapshot("a")["probe_out"])
+        self.assertIsNotNone(breaker.try_acquire("a"))
+        # Semaphore slot returned too (acquire would block otherwise).
+        self.assertTrue(semaphore.acquire(blocking=False))
+        semaphore.release()
+
+    def test_abandoned_engines_bounded_by_semaphore(self):
+        semaphore = threading.BoundedSemaphore(1)
+        release = threading.Event()
+        calls = []
+
+        def engine(name, timeout):
+            calls.append(name)
+            release.wait(5)
+            return results(5, name), None, 200
+
+        # First search abandons its engine at the deadline; the slot is
+        # held by the still-running engine, so a second search launches
+        # nothing instead of piling up another abandoned thread.
+        found, _, tried = orchestrate(
+            ["a", "b"],
+            engine,
+            deadline=time.monotonic() + 0.3,
+            engine_timeout_s=2.0,
+            is_wikipedia=is_wiki,
+            breaker=CircuitBreaker(),
+            hedge_delays=(0.05,),
+            engine_semaphore=semaphore,
+        )
+        self.assertEqual(tried, 1)
+        found2, _, tried2 = orchestrate(
+            ["c"],
+            engine,
+            deadline=time.monotonic() + 0.3,
+            engine_timeout_s=2.0,
+            is_wikipedia=is_wiki,
+            breaker=CircuitBreaker(),
+            hedge_delays=(0.05,),
+            engine_semaphore=semaphore,
+        )
+        self.assertEqual(tried2, 0)
+        self.assertEqual(calls, ["a"])
+        release.set()
+        time.sleep(0.2)  # abandoned engine finishes, frees the slot
+        self.assertTrue(semaphore.acquire(blocking=False))
+        semaphore.release()
 
 
 class RawSearchClassificationTest(unittest.TestCase):
