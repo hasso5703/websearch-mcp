@@ -426,6 +426,14 @@ _SCRUB_CREDENTIAL_PARAM = re.compile(
     r"x-goog-[a-z-]+)=)[^&\s#]*"
 )
 _SCRUB_BEARER_BASIC = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+# Bare label=value in server detail text ("denied sig=..."), not only in a
+# URL query: the value is scrubbed wherever the label appears.
+_SCRUB_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+    r"session[_-]?(?:id|token|key)|client[_-]?secret|private[_-]?key|"
+    r"token|secret|signature|sig|sid|jwt|password|passwd|pwd|authorization)"
+    r"(\s*[:=]\s*)[^\s,;\"']+"
+)
 
 
 def scrub_message(text: str, limit: int = 500) -> str:
@@ -434,6 +442,7 @@ def scrub_message(text: str, limit: int = 500) -> str:
     text = _PEM_PRIVATE_KEY.sub("[private key redacted]", text)
     text = _SCRUB_URL_USERINFO.sub(r"\1", text)
     text = _SCRUB_CREDENTIAL_PARAM.sub(r"\1[redacted]", text)
+    text = _SCRUB_CREDENTIAL_ASSIGNMENT.sub(r"\1\2[redacted]", text)
     text = _SCRUB_BEARER_BASIC.sub(r"\1 [redacted]", text)
     # Whole URLs go too: engine/proxy/pinned-IP URLs have no place in errors.
     text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://\S+", "[url]", text)
