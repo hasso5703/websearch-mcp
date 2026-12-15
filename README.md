@@ -139,31 +139,41 @@ uv tool install --from git+https://github.com/hasso5703/websearch-mcp@v0.4.0 web
 ```
 
 Then register the plain `websearch-mcp` command (same PATH caveat).
-Upgrade with `uv tool upgrade websearch-mcp` after bumping the pin, or
-reinstall from the new tag.
+To upgrade a pinned-tag install, reinstall from the new tag
+(`uv tool install --force --from git+https://github.com/hasso5703/websearch-mcp@vX.Y.Z websearch-mcp`):
+`uv tool upgrade` only moves within the source you installed from, so
+it will not jump a pinned `@v0.4.0` tag to a newer release.
 
 ## How search works
 
-Engines run **one backend at a time** in tiers — tier 1: Brave,
-DuckDuckGo, Mojeek; tier 2: Startpage, Yahoo — never as a `ddgs`
-multi-backend sweep whose slowest engine eats the whole budget.
-Scheduling is hedged:
+Each engine is a **single-backend** `ddgs` call in tiers — tier 1:
+Brave, DuckDuckGo, Mojeek; tier 2: Startpage, Yahoo — never a `ddgs`
+multi-backend sweep whose slowest engine eats the whole budget. Hedged
+engines do run concurrently with each other. Scheduling is hedged:
 
 - A weighted-rotating primary starts immediately; further engines hedge
   in after 1.2 s / 2.5 s / 4 s / 5.5 s while usable results are short
   (the delay applies even if an engine finishes empty instantly, so a
   rate-limited primary cannot burst across every engine).
-- 5 usable results accept at once; 3 accept after a short grace period.
-  Wikipedia results never count toward the minimum.
+- 5 usable **non-Wikipedia** results accept at once; 3 non-Wikipedia
+  results accept after a short grace period. Wikipedia results never
+  count toward either threshold. (Library callers asking for a
+  different `max_results` get thresholds scaled to the ask.)
+- Hedging stops after two empty sweeps instead of spending quota on
+  every remaining engine.
 - A per-engine **circuit breaker** captures real HTTP statuses: a
   429/403/202 opens the circuit for 10 minutes (tripling per repeat,
   capped at 2 hours), a timeout for 2 minutes, three consecutive empty
   sweeps for 5 minutes; after cooldown a single half-open probe decides.
-- An empty sweep across several engines is reported honestly as
-  **throttled** (that is how rate limiting surfaces), not as "no matches".
+- Classification is honest about its evidence: **throttled** requires a
+  status signal (429/403/202) or a timeout. Engines that answer with no
+  results and no such signal are a genuine **empty** ("no matches"),
+  however many of them there were.
 - If general search yields nothing usable, an independent Wikipedia API
-  fallback answers instead, clearly labelled Wikipedia-only and treated
-  as degraded.
+  fallback answers instead (the edition matching
+  `WEBSEARCH_MCP_REGION`, routed through `WEBSEARCH_MCP_PROXY` when
+  one is configured), clearly labelled Wikipedia-only and treated as
+  degraded.
 
 A **governor** sits in front of all of this so bursts cannot trip engine
 rate limits or the MCP client's request timeout (the opaque
@@ -178,7 +188,12 @@ rate limits or the MCP client's request timeout (the opaque
   coalescing of identical concurrent queries, and a short TTL cache —
   including brief negative caching of throttled/empty/degraded outcomes
   so a burst does not re-hammer rate-limited engines. Cache keys are
-  stored hashed; a query or URL never sits in memory as a readable key.
+  stored hashed; a query or URL never sits in memory as a readable key,
+  and the cache is bounded in bytes as well as entries. A search worker
+  abandoned at the budget keeps its admission slot and its singleflight
+  until it really finishes, so abandonment cannot multiply concurrent
+  runners past the cap; followers of the same query wait for its real
+  result instead of relaunching.
 
 URL fetches have their own admission semaphore (default 4 concurrent)
 and the document cache described above.
@@ -204,15 +219,20 @@ today**; there is no API-key handling in this codebase.
 ## Browser profile
 
 Page fetches present a coherent recent-browser identity by default
-(`WEBSEARCH_MCP_BROWSER_PROFILE=on`): a stable User-Agent per fetch
-(Chrome 159 / Firefox 162 / Safari 27.2 at the time of writing) with the
-matching header set for that family — `Accept`, `Accept-Language`
-(default `fr-FR,fr;q=0.9,en;q=0.8`), `Sec-Fetch-*`,
+(`WEBSEARCH_MCP_BROWSER_PROFILE=on`): one profile is picked per
+process and kept for its lifetime (a User-Agent that changes every
+fetch is itself an anomaly; Chrome 159 / Firefox 162 / Safari 27.2 at
+the time of writing), with the matching header set for that family —
+per-family `Accept`, `Accept-Language`
+(default `fr-FR,fr;q=0.9,en;q=0.8`), `Sec-Fetch-*` (with
+same-origin/same-site/cross-site computed per hop and
+`Sec-Fetch-User` only on the initial navigation),
 `Upgrade-Insecure-Requests`, and `sec-ch-ua*` client hints for Chrome —
 in browser header order, kept stable across redirect hops. This is the
 same spirit as upstream's User-Agent rotation, made internally
 consistent: many sites refuse or degrade requests whose headers
-contradict each other.
+contradict each other. An unparsable `WEBSEARCH_MCP_BROWSER_PROFILE`
+value fails closed to the honest identity, with a warning.
 
 Set `WEBSEARCH_MCP_BROWSER_PROFILE=off` for an honest crawler identity:
 `User-Agent: websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)`
@@ -225,17 +245,25 @@ Firm limits — this is compatibility, not evasion:
 - No CAPTCHA solving, no login, no paywall bypass, no authenticated
   robots handling. A bot-check refusal is reported as such, with advice
   to use another source.
-- Sites can still block the request (TLS fingerprint, IP reputation);
-  the profile only removes header incoherence as a reason.
+- Sites can still block the request, and the transport gives the game
+  away to anything that looks: HTTP/1.1 only (no HTTP/2), a
+  Python/OpenSSL TLS fingerprint, and an `Accept-Encoding` naming only
+  `gzip, deflate` (never `br`/`zstd`, which this fetcher cannot
+  decode) where a real browser advertises more. The profile only
+  removes header incoherence as a reason to refuse.
 
 ## Security
 
 - **Untrusted content.** Every tool return — search snippets, fetched
   pages, PDFs, transcripts, READMEs — is wrapped in an
-  `<untrusted_web_content>` block after shielding, so page content
-  cannot close the block and inject instructions. The server's MCP
-  `instructions` tell the model to treat it strictly as data. Truncation
-  notices stay inside the block with the text they describe.
+  `<untrusted_web_content>` block after shielding delimiter-tag
+  variants (`</tag foo>`, `</tag/>`, `< /tag>`, zero-width spellings),
+  so page content cannot trivially close the block early. This is
+  defence in depth, not a guarantee: delimiters help the model see the
+  boundary, they cannot by themselves make injected instructions
+  harmless. The server's MCP `instructions` tell the model to treat it
+  strictly as data. Truncation notices stay inside the block with the
+  text they describe.
 - **SSRF protection.** Fetches resolve the host first, reject any
   non-public address (loopback, RFC1918, link-local including cloud
   metadata, CGNAT, multicast, IPv6 equivalents — a mixed answer is
@@ -247,10 +275,15 @@ Firm limits — this is compatibility, not evasion:
 - **Credential gates.** URLs with embedded credentials
   (`user:password@host`) are refused. A user-supplied URL carrying a
   credential-like parameter (`api_key`, `token`, `sig`,
-  `X-Amz-Signature`, …) is refused before fetch or cache, so the secret
-  is never sent onward, stored, or echoed. Server redirect targets are
-  exempt — signed CDN URLs are how downloads work — and are followed,
-  but their values are never re-emitted: error messages are scrubbed
+  `X-Amz-Signature`, and suffix spellings like `id_token`, `x-api-key`,
+  `session_key`, `personal_access_token`, `aws_secret_access_key`,
+  `X-Amz-Security-Token`, including `;`-separated, `#/cb?token=`
+  fragment and matrix-parameter forms) is refused before fetch or
+  cache, so the secret is never sent onward, stored, or echoed. Search
+  results have credential parameters scrubbed from their hrefs before
+  re-emission. Server redirect targets are exempt — signed CDN URLs
+  are how downloads work — and are followed, but their values are
+  never re-emitted: error messages are scrubbed
   (userinfo, credential parameters and assignments, bearer/basic tokens,
   PEM blocks, whole URLs) and displayed URLs carry scheme/host/path only.
 - **Ports and downgrade.** Only the standard port for the scheme is
@@ -318,9 +351,12 @@ a bound.
 | `WEBSEARCH_MCP_SEARCH_MAX_INFLIGHT` | `2` | Concurrent searches past which new ones are shed as busy (1–16). |
 | `WEBSEARCH_MCP_SEARCH_CACHE_TTL_S` | `600` | Result/document cache lifetime; `0` disables (0–86400). |
 | `WEBSEARCH_MCP_SEARCH_CACHE_MAX_ENTRIES` | `512` | Cache size cap; `0` disables the cache (0–10000). |
+| `WEBSEARCH_MCP_SEARCH_CACHE_MAX_BYTES` | `33554432` | Cache byte cap (32 MiB, LRU eviction); `0` disables the cache. |
 | `WEBSEARCH_MCP_SEARCH_NEGATIVE_CACHE_TTL_S` | `90` | How long throttled/empty outcomes are cached (0–3600). |
 | `WEBSEARCH_MCP_SEARCH_DEGRADED_CACHE_TTL_S` | `120` | How long degraded (Wikipedia-only) answers are cached (0–3600). |
 | `WEBSEARCH_MCP_ENGINE_TIMEOUT_S` | `6` | Per-engine timeout inside the hedged ensemble (1–15). Alias: `..._SEARCH_ENGINE_TIMEOUT_S`. |
+| `WEBSEARCH_MCP_ENGINE_MAX_INFLIGHT` | `8` | Cap on engine threads actually running, abandoned ones included (1–64). |
+| `WEBSEARCH_MCP_MAX_CONCURRENT_CALLS` | `8` | MCP tool calls admitted at once; excess calls are refused as busy (1–64). |
 | `WEBSEARCH_MCP_REGION` | `fr-fr` | Search region passed to the engines. |
 | `WEBSEARCH_MCP_SAFESEARCH` | `moderate` | `on` / `moderate` / `off`; anything else falls back to `moderate`. |
 | `WEBSEARCH_MCP_PROXY` | _(none)_ | Explicit proxy for search engines and YouTube captions. Declare it in filtered-env clients (Hermes); ambient proxy variables are not inherited by those paths. |
@@ -329,11 +365,15 @@ a bound.
 | `WEBSEARCH_MCP_ACCEPT_LANGUAGE` | `fr-FR,fr;q=0.9,en;q=0.8` | `Accept-Language` sent with the browser profile. |
 | `WEBSEARCH_MCP_FETCH_MAX_INFLIGHT` | `4` | Concurrent page fetches process-wide (1–16). |
 | `WEBSEARCH_MCP_CONVERT_TIMEOUT_S` | `10` | Time budget for HTML→Markdown / PDF extraction (1–30). |
+| `WEBSEARCH_MCP_CONVERT_MAX_INFLIGHT` | `8` | Cap on conversion/PDF threads, abandoned ones included (1–64). |
 | `WEBSEARCH_MCP_ALLOW_NONSTANDARD_PORTS` | `off` | `1` allows fetching nonstandard ports (every hop). |
 | `WEBSEARCH_MCP_DISABLE_DNS_PINNING` | `off` | `1` lets a configured proxy resolve hostnames. Read the [risk note](#security) first. |
 | `WEBSEARCH_MCP_YOUTUBE_LANG` | `fr,en` | Preferred caption languages, in order. |
 
-Boolean variables accept `1/true/yes/on` and `0/false/no/off`.
+Boolean variables accept `1/true/yes/on` and `0/false/no/off`. An
+empty `WEBSEARCH_MCP_*` variable does not mask a set `UNSLOTH_MCP_*`
+one. An unparsable `WEBSEARCH_MCP_BROWSER_PROFILE` fails closed to
+`off` with a warning.
 
 ## Divergences from upstream
 
@@ -380,11 +420,12 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-The suite (150+ tests) is fully offline by default: fake transports,
-local sockets, fake `ddgs` engines, and a real MCP handshake against
-the server subprocess. Live-network tests are separate and skipped
-unless `RUN_NETWORK_TESTS=1`. CI runs the offline suite on Python 3.10
-and 3.12.
+The suite is fully offline by default: fake transports, local sockets,
+fake `ddgs` engines, and a real MCP handshake against the server
+subprocess. Live-network tests are separate and skipped unless
+`RUN_NETWORK_TESTS=1`. CI runs the offline suite on Python 3.10 and
+3.12, plus a job that installs the built wheel (non-editable
+`pip install .`) and runs the suite against the installed package.
 
 Note: `uvx` caches its build per package **version**, so edits under
 `src/` are not picked up by a `uvx` client until `version` in
@@ -395,10 +436,15 @@ editable venv's `.venv/bin/websearch-mcp` instead.
 
 AGPL-3.0-only, matching the upstream Unsloth Studio license
 (`studio/LICENSE.AGPL-3.0`). The full text is in [`LICENSE`](./LICENSE).
-This is a derivative of AGPL-3.0 code: any distribution or network use
-must remain AGPL-3.0 and keep the source available. Upstream copyright
-notices are preserved in each file; original code is by the Unsloth AI
-Inc. team, standalone hardening and packaging by Hasan.
+This is a derivative of AGPL-3.0 code, so distributing it (or a modified
+version) carries the AGPL's source-availability obligations, and the
+AGPL's network-use clause (section 13) applies to a *modified* version
+interacting with users over a network. Merely running the unmodified
+server locally over stdio is not, by itself, network use of a modified
+version. This is a summary, not legal advice; the license text governs.
+Upstream copyright notices are preserved in each file; original code is
+by the Unsloth AI Inc. team, standalone hardening and packaging by
+Hasan.
 
 ## Trademark / affiliation
 
