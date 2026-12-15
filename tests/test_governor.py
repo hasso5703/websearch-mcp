@@ -149,15 +149,95 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(g.cache_get("c"), "3")
 
 
+    def test_cache_bounded_in_bytes_with_lru_eviction(self):
+        g = make(cache_max_bytes=100, cache_max_entries=100)
+        g.cache_put("a", "x" * 60, ttl_s=60)
+        g.cache_put("b", "y" * 60, ttl_s=60)  # evicts a (LRU) to fit bytes
+        self.assertIsNone(g.cache_get("a"))
+        self.assertEqual(g.cache_get("b"), "y" * 60)
+        self.assertLessEqual(g._cache_bytes, 100)
+        # A single entry larger than the byte cap is never cached.
+        g.cache_put("huge", "z" * 101, ttl_s=60)
+        self.assertIsNone(g.cache_get("huge"))
+        # Byte accounting tracks replacement and expiry.
+        g.cache_put("b", "y" * 10, ttl_s=60)
+        self.assertEqual(g._cache_bytes, 10)
+
+    def test_cache_max_bytes_zero_disables(self):
+        with clean_env(WEBSEARCH_MCP_SEARCH_CACHE_MAX_BYTES="0"):
+            g = _Governor()
+        g.cache_put("k", "v")
+        self.assertIsNone(g.cache_get("k"))
+
+
 class DeadlineAndBusyTest(unittest.TestCase):
-    def test_slow_worker_cut_at_budget_slot_released(self):
-        g = make(budget_s=0.3)
+    def test_slow_worker_cut_at_budget_slot_held_until_worker_finishes(self):
+        # Inverted post-review: releasing the abandoned worker's slot let
+        # max_inflight=1 run 3 runners at once. The leader still returns
+        # at the budget, but admission stays occupied until the worker
+        # really ends.
+        g = make(budget_s=0.3, max_inflight=1)
         started = time.monotonic()
-        out = g.run_search(lambda: (time.sleep(2), (gov.OK, "late"))[1], "q")
+        out = g.run_search(lambda: (time.sleep(1.2), (gov.OK, "late"))[1], "q")
         elapsed = time.monotonic() - started
         self.assertIn("too slowly", out)
         self.assertLess(elapsed, 1.0)
-        self.assertEqual(g._inflight, 0)  # hung worker cannot hold admission
+        self.assertEqual(g._inflight, 1)  # abandoned worker still holds it
+        # A different query is shed, not run concurrently.
+        out2 = g.run_search(lambda: (gov.OK, "second"), "other")
+        self.assertIn("busy", out2)
+        deadline = time.monotonic() + 3
+        while g._inflight and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(g._inflight, 0)
+
+    def test_abandoned_workers_never_exceed_max_inflight(self):
+        g = make(budget_s=0.2, max_inflight=1)
+        running = []
+        peak = []
+        lock = threading.Lock()
+
+        def runner():
+            with lock:
+                running.append(1)
+                peak.append(len(running))
+            time.sleep(0.8)
+            with lock:
+                running.pop()
+            return gov.OK, "late"
+
+        for i in range(3):
+            g.run_search(runner, f"q{i}")
+        self.assertEqual(max(peak), 1)  # never 3 concurrent runners
+        deadline = time.monotonic() + 3
+        while g._inflight and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(g._inflight, 0)
+
+    def test_follower_waits_for_abandoned_flight_without_relaunch(self):
+        g = make(budget_s=0.4, max_inflight=1)
+        calls = []
+
+        def runner():
+            calls.append(1)
+            time.sleep(0.7)
+            return gov.OK, "late result"
+
+        leader_out = []
+        leader = threading.Thread(
+            target=lambda: leader_out.append(g.run_search(runner, "same")),
+            daemon=True,
+        )
+        leader.start()
+        time.sleep(0.5)  # leader abandoned at its budget; flight kept
+        self.assertEqual(len(calls), 1)
+        # Follower arriving after abandonment shares the flight: it gets
+        # the real result within its own budget, no second sweep.
+        out = g.run_search(runner, "same")
+        self.assertEqual(out, "late result")
+        self.assertEqual(len(calls), 1)
+        leader.join(5)
+        self.assertIn("too slowly", leader_out[0])
 
     def test_late_success_warms_cache(self):
         g = make(budget_s=0.2)
@@ -275,7 +355,11 @@ class PenaltyTest(unittest.TestCase):
         g = make()
         g._note_outcome(gov.THROTTLED)
         self.assertEqual(g._penalty, 1.0)
+        # EMPTY is a genuine no-results answer now, not a congestion
+        # signal: it must not raise the penalty.
         g._note_outcome(gov.EMPTY)
+        self.assertAlmostEqual(g._penalty, 1.0, delta=0.01)
+        g._note_outcome(gov.DEGRADED)
         self.assertAlmostEqual(g._penalty, 1.5, delta=0.01)
         g._note_outcome(gov.OK)
         self.assertAlmostEqual(g._penalty, 1.2, delta=0.01)

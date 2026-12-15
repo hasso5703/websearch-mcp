@@ -26,7 +26,10 @@ This governor fixes both ends of that:
   rate-limited engines does not re-hammer them. Cache keys are stored hashed:
   a URL or query never sits in memory as a readable key.
 - Identical concurrent searches are coalesced (singleflight): one leader runs,
-  followers share its result instead of spending engine quota twice.
+  followers share its result instead of spending engine quota twice. A worker
+  abandoned at the budget keeps both its admission slot and its flight until
+  it really finishes, so abandonment can never multiply concurrent runners
+  past ``max_inflight`` or let a follower relaunch the same sweep.
 
 Everything here is standalone glue. Configuration is read once at construction
 from ``WEBSEARCH_MCP_*`` (falling back to ``UNSLOTH_MCP_*``) and clamped to
@@ -39,6 +42,7 @@ import hashlib
 import random
 import threading
 import time
+from collections import OrderedDict
 from typing import Callable
 
 from ._env import env_float, env_int
@@ -82,19 +86,46 @@ def _hash_key(key: object) -> str:
     return hashlib.sha256(repr(key).encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def normalize_query_key(query: str, max_results: int) -> tuple:
-    """Cache key for a search: case and whitespace differences are one query."""
-    return ("query", " ".join(query.casefold().split()), max_results)
+def normalize_query_key(
+    query: str,
+    max_results: int,
+    region: str = "",
+    safesearch: str = "",
+    proxy: str = "",
+) -> tuple:
+    """Cache key for a search: case and whitespace differences are one query.
+
+    Region/safesearch/proxy are part of the key: the same words answered
+    for another region (or through another egress) are a different result
+    set and must not be served from this one's cache entry.
+    """
+    return (
+        "query",
+        " ".join(query.casefold().split()),
+        max_results,
+        region.strip().lower(),
+        safesearch.strip().lower(),
+        proxy,
+    )
 
 
 class _Flight:
-    """One in-progress singleflight call; followers wait on ``done``."""
+    """One in-progress singleflight call; followers wait on ``done``.
 
-    __slots__ = ("done", "result")
+    ``deferred`` marks a leader that returned at its budget while its
+    worker is still running: the flight then stays registered until the
+    worker calls ``complete`` with the real result, so followers arriving
+    meanwhile wait for that result (or their own timeout) instead of
+    launching a duplicate sweep.
+    """
+
+    __slots__ = ("done", "result", "deferred", "complete")
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.result: str | None = None
+        self.deferred = False
+        self.complete: Callable[[str], None] | None = None
 
 
 class _Governor:
@@ -146,6 +177,20 @@ class _Governor:
                 env_int(512, "SEARCH_CACHE_MAX_ENTRIES", lo=0, hi=10000),
             )
         )
+        # Byte bound as well as entry bound: one cached document can hold
+        # ~1 MB of text, so an entry count alone does not bound memory.
+        # 0 disables caching, like CACHE_MAX_ENTRIES=0.
+        self._cache_max_bytes = int(
+            cfg(
+                "cache_max_bytes",
+                env_int(
+                    32 * 1024 * 1024,
+                    "SEARCH_CACHE_MAX_BYTES",
+                    lo=0,
+                    hi=1024 * 1024 * 1024,
+                ),
+            )
+        )
         # Negative caching: throttled/empty sweeps and degraded answers.
         self._negative_ttl_s = cfg(
             "negative_ttl_s",
@@ -157,7 +202,9 @@ class _Governor:
         )
 
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, str]] = {}
+        # hashed key -> (expiry, text, size_bytes), least-recently-used first
+        self._cache: OrderedDict[str, tuple[float, str, int]] = OrderedDict()
+        self._cache_bytes = 0
         self._flights: dict[str, _Flight] = {}
         self._inflight = 0
         # Monotonic time before which the next search start must wait.
@@ -170,10 +217,27 @@ class _Governor:
         """Hard per-search budget, so callers can cap their own deadline to it."""
         return self._budget_s
 
+    @property
+    def cache_ttl_s(self) -> float:
+        return self._cache_ttl_s
+
+    @property
+    def negative_ttl_s(self) -> float:
+        return self._negative_ttl_s
+
+    @property
+    def degraded_ttl_s(self) -> float:
+        return self._degraded_ttl_s
+
     # -- cache -----------------------------------------------------------
 
+    def _cache_drop_locked(self, hashed: str) -> None:
+        hit = self._cache.pop(hashed, None)
+        if hit is not None:
+            self._cache_bytes -= hit[2]
+
     def cache_get(self, key: object) -> str | None:
-        if self._cache_max_entries <= 0:
+        if self._cache_max_entries <= 0 or self._cache_max_bytes <= 0:
             return None
         hashed = _hash_key(key)
         now = time.monotonic()
@@ -181,36 +245,46 @@ class _Governor:
             hit = self._cache.get(hashed)
             if hit is None:
                 return None
-            expiry, text = hit
+            expiry, text, _size = hit
             if expiry <= now:
-                self._cache.pop(hashed, None)
+                self._cache_drop_locked(hashed)
                 return None
+            self._cache.move_to_end(hashed)
             return text
 
     def cache_put(self, key: object, text: str, ttl_s: float | None = None) -> None:
         ttl = self._cache_ttl_s if ttl_s is None else ttl_s
-        if ttl <= 0 or self._cache_max_entries <= 0:
+        if ttl <= 0 or self._cache_max_entries <= 0 or self._cache_max_bytes <= 0:
             return
+        size = len(text.encode("utf-8", "surrogatepass"))
+        if size > self._cache_max_bytes:
+            return  # one entry may not evict the whole cache / exceed the cap
         hashed = _hash_key(key)
         now = time.monotonic()
         with self._lock:
-            if hashed not in self._cache and len(self._cache) >= self._cache_max_entries:
-                # Cheap prune: drop everything already expired, then, if still
-                # full, the soonest-to-expire entry. Keeps the dict bounded
-                # without a heap; the cache is small and reads dominate.
-                dead = [k for k, (exp, _) in self._cache.items() if exp <= now]
-                for k in dead:
-                    self._cache.pop(k, None)
-                while len(self._cache) >= self._cache_max_entries and self._cache:
-                    oldest = min(self._cache, key=lambda k: self._cache[k][0])
-                    self._cache.pop(oldest, None)
-            if len(self._cache) < self._cache_max_entries or hashed in self._cache:
-                self._cache[hashed] = (now + ttl, text)
+            self._cache_drop_locked(hashed)
+            # Evict expired first, then least-recently-used, until both the
+            # entry cap and the byte cap admit the new entry.
+            for dead in [k for k, (exp, _t, _s) in self._cache.items() if exp <= now]:
+                self._cache_drop_locked(dead)
+            while self._cache and (
+                len(self._cache) >= self._cache_max_entries
+                or self._cache_bytes + size > self._cache_max_bytes
+            ):
+                self._cache_drop_locked(next(iter(self._cache)))
+            if len(self._cache) < self._cache_max_entries:
+                self._cache[hashed] = (now + ttl, text, size)
+                self._cache_bytes += size
 
     # -- singleflight ------------------------------------------------------
 
     def coalesce(
-        self, key: object, fn: Callable[[], str], timeout_s: float
+        self,
+        key: object,
+        fn: Callable,
+        timeout_s: float,
+        *,
+        flight_aware: bool = False,
     ) -> tuple[str | None, bool]:
         """Run ``fn`` once per key among concurrent callers.
 
@@ -218,6 +292,11 @@ class _Governor:
         the leader's result in time, ``(None, False)`` for a follower whose
         wait ran out. Leader exceptions propagate to the leader only;
         followers then get ``(None, False)`` and may retry on their own.
+
+        With ``flight_aware``, ``fn`` receives the flight: it may set
+        ``flight.deferred`` and return its own (budget) answer while a
+        worker keeps running; the flight then stays registered until the
+        worker calls ``flight.complete(result)``.
         """
         hashed = _hash_key(key)
         with self._lock:
@@ -232,14 +311,28 @@ class _Governor:
             if flight.done.wait(max(0.0, timeout_s)) and flight.result is not None:
                 return flight.result, True
             return None, False
-        try:
-            result = fn()
-            flight.result = result
-            return result, True
-        finally:
+
+        def complete(result: str | None) -> None:
             with self._lock:
-                self._flights.pop(hashed, None)
+                if self._flights.get(hashed) is flight:
+                    self._flights.pop(hashed, None)
+                if flight.result is None:
+                    flight.result = result
             flight.done.set()
+
+        flight.complete = complete
+        try:
+            result = fn(flight) if flight_aware else fn()
+        except BaseException:
+            if not flight.deferred:
+                complete(None)  # followers get (None, False), may retry
+            raise
+        if flight.deferred:
+            # The worker owns completion now; the leader's own answer is
+            # not the flight result followers are waiting for.
+            return result, True
+        complete(result)
+        return result, True
 
     # -- admission and throttle -----------------------------------------
 
@@ -278,11 +371,13 @@ class _Governor:
     def _note_outcome(self, status: str) -> None:
         """Move the throttle penalty on the engines' response. A throttled or
         budget-killed sweep raises it (additive, capped); a clean success
-        decays it; an empty or degraded sweep nudges it up gently since ddgs
-        surfaces a rate-limited sweep as an empty one."""
+        decays it; a degraded (Wikipedia-only) answer nudges it up gently.
+        EMPTY is a genuine no-results answer (throttling is classified from
+        HTTP status signals, not from emptiness alone), so it does not
+        punish the next search."""
         with self._lock:
             self._decayed_penalty_locked(time.monotonic())
-            if status in (THROTTLED, EMPTY, DEGRADED):
+            if status in (THROTTLED, DEGRADED):
                 bump = (
                     self._penalty_step_s
                     if status == THROTTLED
@@ -293,7 +388,7 @@ class _Governor:
                 self._penalty *= self._penalty_decay
                 if self._penalty < 0.05:
                     self._penalty = 0.0
-            # ERROR leaves the penalty untouched: a fetch bug is not congestion.
+            # EMPTY/ERROR leave the penalty untouched: not congestion.
 
     # -- the one entry point --------------------------------------------
 
@@ -311,8 +406,9 @@ class _Governor:
             return cached
         result, completed = self.coalesce(
             ("search", cache_key),
-            lambda: self._run_search_leader(runner, cache_key),
+            lambda flight: self._run_search_leader(runner, cache_key, flight),
             timeout_s=self._budget_s,
+            flight_aware=True,
         )
         if completed and result is not None:
             return result
@@ -321,7 +417,7 @@ class _Governor:
         return _BUDGET_MESSAGE
 
     def _run_search_leader(
-        self, runner: Callable[[], tuple[str, str]], cache_key: object
+        self, runner: Callable[[], tuple[str, str]], cache_key: object, flight: _Flight
     ) -> str:
         # A previous flight may have filled the cache while we queued.
         cached = self.cache_get(cache_key)
@@ -333,33 +429,47 @@ class _Governor:
         if start_at is None:
             return _busy_message(wait)
 
-        released = threading.Event()
-
-        def release_slot() -> None:
-            # Exactly once, whoever gets there first: the worker when it
-            # truly finishes, or the budget path when it abandons the worker.
-            with self._lock:
-                if released.is_set():
-                    return
-                released.set()
-                if self._inflight > 0:
-                    self._inflight -= 1
-
-        box: dict[str, tuple[str, str]] = {}
+        # Shared leader/worker state, mutated only under state_lock so the
+        # abandon decision and the worker's finish cannot race: exactly one
+        # of them notes the outcome, and a deferred flight always completes.
+        state_lock = threading.Lock()
+        state: dict = {"abandoned": False, "finished": False, "text": None}
+        worker_done = threading.Event()
 
         def worker() -> None:
             try:
-                box["result"] = runner()
-            except BaseException:  # noqa: BLE001 - classified, never raised
-                # No exception text: it can quote engine URLs or credentials.
-                box["result"] = (ERROR, "Search failed: unexpected error.")
+                try:
+                    status, text = runner()
+                except BaseException:  # noqa: BLE001 - classified, never raised
+                    # No exception text: it can quote engine URLs or credentials.
+                    status, text = ERROR, "Search failed: unexpected error."
+                with state_lock:
+                    state["finished"] = True
+                    state["text"] = text
+                    abandoned = state["abandoned"]
+                if not abandoned:
+                    self._note_outcome(status)
+                # A late result still warms the cache for the next caller,
+                # even though the leader already got the budget message.
+                if status == OK:
+                    self.cache_put(cache_key, text)
+                elif status in (EMPTY, THROTTLED):
+                    self.cache_put(cache_key, text, ttl_s=self._negative_ttl_s)
+                elif status == DEGRADED:
+                    self.cache_put(cache_key, text, ttl_s=self._degraded_ttl_s)
             finally:
-                release_slot()
-                # A late success still warms the cache for the next caller,
-                # even though this caller already got the budget message.
-                late = box.get("result")
-                if late is not None and late[0] == OK:
-                    self.cache_put(cache_key, late[1])
+                # The slot is released here and only here: a worker abandoned
+                # at the budget keeps holding admission until it really
+                # finishes, so max_inflight bounds real concurrent runners.
+                with self._lock:
+                    if self._inflight > 0:
+                        self._inflight -= 1
+                with state_lock:
+                    abandoned = state["abandoned"]
+                    text = state["text"]
+                worker_done.set()
+                if abandoned and flight.complete is not None:
+                    flight.complete(text)
 
         try:
             wait = start_at - time.monotonic()
@@ -367,28 +477,38 @@ class _Governor:
                 time.sleep(min(wait, max(0.0, deadline - time.monotonic())))
             thread = threading.Thread(target=worker, name="ddgs-search", daemon=True)
             thread.start()
-            thread.join(max(0.0, deadline - time.monotonic()))
         except BaseException:
-            release_slot()
+            # The worker never started, so there is no worker to release
+            # the slot; returning it here is the only non-leaking option.
+            with self._lock:
+                if self._inflight > 0:
+                    self._inflight -= 1
             raise
 
-        if "result" not in box:
-            # Worker still running past the budget. It is a daemon; its slot
-            # is returned now so a hung engine cannot hold admission hostage,
-            # and the stall counts as a throttle signal.
-            release_slot()
-            self._note_outcome(THROTTLED)
-            return _BUDGET_MESSAGE
+        if worker_done.wait(max(0.0, deadline - time.monotonic())):
+            return state["text"]
 
-        status, text = box["result"]
-        self._note_outcome(status)
-        if status == OK:
-            self.cache_put(cache_key, text)
-        elif status in (EMPTY, THROTTLED):
-            self.cache_put(cache_key, text, ttl_s=self._negative_ttl_s)
-        elif status == DEGRADED:
-            self.cache_put(cache_key, text, ttl_s=self._degraded_ttl_s)
-        return text
+        with state_lock:
+            if state["finished"]:
+                # Finished in the same instant the budget ran out; the
+                # worker releases the slot and completes the flight via
+                # coalesce (not deferred), so just hand back its text.
+                text = state["text"]
+                finished = True
+            else:
+                # Abandon the worker but keep its slot and its flight: the
+                # stall counts as a throttle signal, followers keep waiting
+                # for the real result instead of relaunching, and new
+                # searches see the slot as occupied until the worker ends.
+                state["abandoned"] = True
+                flight.deferred = True
+                finished = False
+                text = None
+        if finished:
+            worker_done.wait(1.0)
+            return text
+        self._note_outcome(THROTTLED)
+        return _BUDGET_MESSAGE
 
 
 # Module-level singleton; import and use directly from web.py.
