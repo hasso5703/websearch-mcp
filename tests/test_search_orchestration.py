@@ -328,7 +328,10 @@ class OrchestrateTest(unittest.TestCase):
 class RawSearchClassificationTest(unittest.TestCase):
     """_raw_search with a fake ddgs module: no engine is ever contacted."""
 
-    def run_raw(self, per_engine, wiki=None, candidates=("brave", "mojeek")):
+    def run_raw(
+        self, per_engine, wiki=None, candidates=("brave", "mojeek"),
+        statuses=None, max_results=5, env=None,
+    ):
         fake_ddgs = types.ModuleType("ddgs")
         fake_engines = types.ModuleType("ddgs.engines")
         fake_engines.ENGINES = {"text": {name: object() for name in candidates}}
@@ -350,7 +353,7 @@ class RawSearchClassificationTest(unittest.TestCase):
             return real_orchestrate(*args, **kwargs)
 
         with (
-            clean_env(),
+            clean_env(**(env or {})),
             mock.patch.dict(
                 sys.modules, {"ddgs": fake_ddgs, "ddgs.engines": fake_engines}
             ),
@@ -360,20 +363,38 @@ class RawSearchClassificationTest(unittest.TestCase):
             mock.patch.object(web, "_install_engine_status_capture", lambda: None),
             mock.patch.object(web, "_ordered_candidates", lambda tiers: list(candidates)),
             mock.patch.object(web, "_ddgs_text", fake_text),
-            mock.patch.object(web, "_engine_status", lambda name: None),
-            mock.patch.object(web, "_clear_engine_status", lambda name: None),
+            mock.patch.object(
+                web,
+                "_client_engine_status",
+                lambda client, name: (statuses or {}).get(name),
+            ),
             mock.patch.object(
                 web,
                 "_wikipedia_search",
-                wiki or (lambda *a: (_ for _ in ()).throw(RuntimeError("down"))),
+                wiki
+                or (lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down"))),
             ),
             mock.patch.object(_search, "orchestrate", fast_orchestrate),
         ):
-            return web._raw_search("python docs", 5, 10)
+            return web._raw_search("python docs", max_results, 10)
 
-    def test_empty_sweep_multi_engine_is_throttled(self):
+    def test_empty_sweep_multi_engine_is_genuine_empty(self):
+        # Inverted post-review: emptiness alone, with no HTTP status
+        # signal, is a genuine no-results -- not throttling.
         empty = DDGSException("No results found")
-        status, text = self.run_raw({"brave": empty, "mojeek": empty})
+        status, text = self.run_raw(
+            {"brave": empty, "mojeek": empty},
+            statuses={"brave": 200, "mojeek": 200},
+        )
+        self.assertEqual(status, web.EMPTY)
+        self.assertEqual(text, web.EMPTY_SEARCH_RESULTS[0])
+
+    def test_throttle_status_signal_is_throttled(self):
+        empty = DDGSException("No results found")
+        status, text = self.run_raw(
+            {"brave": empty, "mojeek": empty},
+            statuses={"brave": 429, "mojeek": 200},
+        )
         self.assertEqual(status, web.THROTTLED)
         self.assertIn("rate limiting", text)
 
@@ -385,7 +406,7 @@ class RawSearchClassificationTest(unittest.TestCase):
 
     def test_wikipedia_fallback_is_degraded(self):
         empty = DDGSException("No results found")
-        wiki = lambda *a: results(2, "w", host="en.wikipedia.org")  # noqa: E731
+        wiki = lambda *a, **kw: results(2, "w", host="fr.wikipedia.org")  # noqa: E731
         status, text = self.run_raw({"brave": empty, "mojeek": empty}, wiki=wiki)
         self.assertEqual(status, web.DEGRADED)
         self.assertIn("Wikipedia-only", text)
@@ -430,6 +451,62 @@ class RawSearchClassificationTest(unittest.TestCase):
         self.assertNotIn("javascript:", text)
         self.assertNotIn("user:pass", text)
         self.assertNotIn(":8443", text)
+
+
+    def test_acceptance_scales_with_max_results(self):
+        # Asking for 1 result accepts the primary's single result at
+        # once; it must not hedge for the old fixed minimum of 3/5.
+        brave = [{"href": "https://example.com/a", "title": "zzz", "body": "b"}]
+        mojeek = [
+            {"href": "https://example.com/b", "title": "python docs", "body": "python docs"}
+        ] * 5
+        status, text = self.run_raw(
+            {"brave": brave, "mojeek": mojeek}, max_results=1
+        )
+        self.assertEqual(status, web.OK)
+        self.assertIn("example.com/a", text)
+        self.assertNotIn("example.com/b", text)
+
+
+class EngineStatusCaptureTest(unittest.TestCase):
+    def test_status_attached_per_client_not_global_by_name(self):
+        # Two concurrent calls to the same engine keep separate statuses.
+        class FakeEngine:
+            name = "brave"
+
+        first, second = FakeEngine(), FakeEngine()
+        first._websearch_last_status = 429
+        second._websearch_last_status = 200
+        client_a = types.SimpleNamespace(_engines_cache={object: first})
+        client_b = types.SimpleNamespace(_engines_cache={object: second})
+        self.assertEqual(web._client_engine_status(client_a, "brave"), 429)
+        self.assertEqual(web._client_engine_status(client_b, "brave"), 200)
+        self.assertIsNone(web._client_engine_status(client_a, "mojeek"))
+        self.assertIsNone(web._client_engine_status(None, "brave"))
+        self.assertFalse(hasattr(web, "_ENGINE_STATUS"))
+
+
+class WikipediaFallbackTest(unittest.TestCase):
+    def test_language_from_region_and_explicit_proxy(self):
+        captured = {}
+
+        def fake_fetch(url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return None, '{"query": {"search": [{"title": "Chat", "snippet": "s"}]}}', "application/json"
+
+        with mock.patch.object(web, "_fetch_url_raw", fake_fetch):
+            out = web._wikipedia_search(
+                "chat", 5, 3, None,
+                proxy="http://proxy.local:3128", region="fr-fr",
+            )
+        self.assertIn("https://fr.wikipedia.org/w/api.php?", captured["url"])
+        self.assertEqual(captured["proxy"], "http://proxy.local:3128")
+        self.assertEqual(out[0]["href"], "https://fr.wikipedia.org/wiki/Chat")
+        self.assertEqual(web._wikipedia_lang("de-de"), "de")
+        self.assertEqual(web._wikipedia_lang("pt-br"), "pt")
+        self.assertEqual(web._wikipedia_lang("bogus!"), "en")
+        self.assertEqual(web._wikipedia_lang(""), "en")
 
 
 if __name__ == "__main__":

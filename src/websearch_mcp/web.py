@@ -1739,6 +1739,7 @@ def _fetch_url_raw(
     extra_headers: dict | None = None,
     deadline: float | None = None,
     meta_out: dict | None = None,
+    proxy: str | None = None,
 ) -> tuple[str | None, str, str]:
     """Fetch a URL with SSRF protection; return ``(error, body_text, content_type)``.
 
@@ -1750,7 +1751,10 @@ def _fetch_url_raw(
 
     ``deadline`` is an optional ``time.monotonic`` cutoff for the whole fetch
     (redirect hops and body read included); it defaults off so callers keep the
-    old behavior.
+    old behavior. ``proxy`` is an explicit proxy URL (the configured search
+    proxy for the Wikipedia fallback): when given, the request is routed
+    through it instead of any ambient proxy configuration, with the same
+    IP-pinning rules as an ambient proxied fetch.
     """
     from urllib.parse import urlparse
 
@@ -1795,7 +1799,7 @@ def _fetch_url_raw(
             # Decide routing once, on the netloc urllib tests: a pinned request
             # carries an IP, which no NO_PROXY entry matches, so the opener
             # below has to carry the decision rather than re-derive it.
-            proxied = _explicit_proxy_applies(cp.scheme, validated_netloc)
+            proxied = bool(proxy) or _explicit_proxy_applies(cp.scheme, validated_netloc)
             # Resolved after routing, per hop: every validated address is
             # pinned and walked, never re-resolved at dial time.
             ok, reason, pinned_ips = _resolve_with_budget(
@@ -1847,7 +1851,11 @@ def _fetch_url_raw(
                 _SNIHTTPSHandler(current_host, walk, origin),
                 _PinnedHTTPHandler(walk, origin),
             ]
-            if not proxied:
+            if proxy:
+                handlers.append(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                )
+            elif not proxied:
                 # An empty ProxyHandler is the documented way to opt a request
                 # out.
                 handlers.append(urllib.request.ProxyHandler({}))
@@ -2638,10 +2646,14 @@ def _ordered_candidates(tiers: list[list[str]]) -> list[str]:
     return ordered
 
 
-# Last HTTP status per engine, captured by wrapping BaseSearchEngine.request
-# (ddgs discards non-200 statuses, returning None, which hid rate limiting).
-_ENGINE_STATUS: dict[str, int] = {}
-_ENGINE_STATUS_LOCK = threading.Lock()
+# Last HTTP status per engine *call*, captured by wrapping
+# BaseSearchEngine.request (ddgs discards non-200 statuses, returning
+# None, which hid rate limiting). The status is attached to the engine
+# instance, which belongs to the per-call DDGS client: two concurrent
+# calls to the same engine can never read each other's status (the old
+# process-global dict keyed by engine name could). ddgs runs the engine
+# on its own executor thread, so a thread-local in the caller would not
+# see it either; the instance is the one object both sides share.
 _ENGINE_STATUS_INSTALL_LOCK = threading.Lock()
 
 
@@ -2657,10 +2669,7 @@ def _install_engine_status_capture() -> None:
             @functools.wraps(orig_request)
             def request(self, *args, **kwargs):
                 resp = self.http_client.request(*args, **kwargs)
-                name = getattr(self, "name", None)
-                if isinstance(name, str):
-                    with _ENGINE_STATUS_LOCK:
-                        _ENGINE_STATUS[name] = resp.status_code
+                self._websearch_last_status = resp.status_code
                 if resp.status_code == 200:
                     return resp.text
                 return None
@@ -2671,14 +2680,14 @@ def _install_engine_status_capture() -> None:
         logger.debug("ddgs status capture not installed", exc_info=True)
 
 
-def _engine_status(name: str) -> int | None:
-    with _ENGINE_STATUS_LOCK:
-        return _ENGINE_STATUS.get(name)
-
-
-def _clear_engine_status(name: str) -> None:
-    with _ENGINE_STATUS_LOCK:
-        _ENGINE_STATUS.pop(name, None)
+def _client_engine_status(client, name: str) -> int | None:
+    """HTTP status captured for ``name`` on this call's DDGS client."""
+    cache = getattr(client, "_engines_cache", None) or {}
+    for engine in cache.values():
+        if getattr(engine, "name", None) == name:
+            status = getattr(engine, "_websearch_last_status", None)
+            return status if isinstance(status, int) else None
+    return None
 
 
 def _class_token(name: str) -> str:
@@ -2847,11 +2856,20 @@ def _wrap_ddgs_client(cls, wrap, follow_redirects, signature, ddgs_exception) ->
     cls._websearch_http1_retry = True
 
 
-def _wikipedia_search(query, max_results, timeout, deadline):
-    """search English Wikipedia independently of ddgs through the guarded HTTP fetcher."""
+def _wikipedia_lang(region: str) -> str:
+    """Wikipedia edition for a search region (``fr-fr`` -> ``fr``)."""
+    lang = re.split(r"[-_]", (region or "").strip().lower(), maxsplit=1)[0]
+    return lang if re.fullmatch(r"[a-z]{2,3}", lang) else "en"
+
+
+def _wikipedia_search(query, max_results, timeout, deadline, proxy=None, region="fr-fr"):
+    """Search Wikipedia (edition from the search region) independently of
+    ddgs through the guarded HTTP fetcher, routed through the explicitly
+    configured search proxy when one is set."""
     # ddgs uses a one-result Wikipedia lookup, so full-text search recovers misses and failures.
     from html import unescape
 
+    lang = _wikipedia_lang(region)
     params = urllib.parse.urlencode(
         {
             "action": "query",
@@ -2863,10 +2881,11 @@ def _wikipedia_search(query, max_results, timeout, deadline):
         }
     )
     error, body, _ = _fetch_url_raw(
-        "https://en.wikipedia.org/w/api.php?" + params,
+        f"https://{lang}.wikipedia.org/w/api.php?" + params,
         timeout = timeout,
         deadline = deadline,
         extra_headers = {"User-Agent": "websearch-mcp/0.4 (+https://github.com/hasso5703/websearch-mcp)"},
+        proxy = proxy,
     )
     if error:
         raise RuntimeError(error)
@@ -2876,7 +2895,7 @@ def _wikipedia_search(query, max_results, timeout, deadline):
     return [
         {
             "title": item["title"],
-            "href": "https://en.wikipedia.org/wiki/"
+            "href": f"https://{lang}.wikipedia.org/wiki/"
             + urllib.parse.quote(item["title"].replace(" ", "_"), safe = ""),
             "body": unescape(re.sub(r"<[^>]+>", "", item.get("snippet", ""))),
         }
@@ -2929,30 +2948,41 @@ def _is_fetch_cacheable(text: str) -> bool:
     return len(text) >= _FETCH_CACHE_MIN_CHARS
 
 
-def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
+def _search_region() -> str:
+    return env_str("fr-fr", "REGION").strip() or "fr-fr"
+
+
+def _search_safesearch() -> str:
+    value = env_str("moderate", "SAFESEARCH").strip().lower()
+    return value if value in ("on", "moderate", "off") else "moderate"
+
+
+def _raw_search(
+    query: str, max_results: int, timeout: float | None = None
+) -> tuple[str, str]:
     """Run the hedged multi-engine search and classify the outcome.
 
     Returns `(status, text)` for the governor: OK, DEGRADED (Wikipedia-only),
-    THROTTLED (rate limiting, timeouts, or an empty multi-engine sweep),
-    EMPTY (genuinely nothing from a single engine), or ERROR.
+    THROTTLED (rate-limit status signals or timeouts), EMPTY (engines
+    answered but found nothing -- emptiness alone, without a status
+    signal, is a genuine no-results, not throttling), or ERROR.
 
-    Engines run one backend at a time with a short per-engine timeout
-    (WEBSEARCH_MCP_ENGINE_TIMEOUT_S, default 6s) and hedging (see
-    ``_search.orchestrate``); the ensemble deadline leaves a reserve for
-    the Wikipedia fallback inside the governor's hard budget.
+    Each engine is a single-backend ddgs call with a short per-engine
+    timeout (WEBSEARCH_MCP_ENGINE_TIMEOUT_S, default 6s), hedged so
+    several may run concurrently (see ``_search.orchestrate``); the
+    ensemble deadline leaves a reserve for the Wikipedia fallback inside
+    the governor's hard budget, which is also the default timeout.
     """
     from ._search import orchestrate
 
-    total = float(timeout) if timeout else 18.0
+    total = float(timeout) if timeout else governor.budget_s
     start = time.monotonic()
     deadline = start + total
     reserve = min(3.0, total * 0.25)
     ensemble_deadline = deadline - reserve
     engine_timeout = env_float(6.0, "ENGINE_TIMEOUT_S", "SEARCH_ENGINE_TIMEOUT_S", lo=1.0, hi=15.0)
-    region = env_str("fr-fr", "REGION").strip() or "fr-fr"
-    safesearch = env_str("moderate", "SAFESEARCH").strip().lower()
-    if safesearch not in ("on", "moderate", "off"):
-        safesearch = "moderate"
+    region = _search_region()
+    safesearch = _search_safesearch()
     proxy = env_raw("PROXY") or None
     debug = env_bool(False, "DEBUG")
 
@@ -2982,7 +3012,7 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
 
         def run_engine(name: str, timeout_s: float):
             nonlocal last_error
-            _clear_engine_status(name)
+            client = None
             try:
                 client = DDGS(proxy=proxy, timeout=timeout_s)
                 found = _usable_search_results(
@@ -2997,22 +3027,29 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
                 )
             except Exception as exc:  # noqa: BLE001 - classified below
                 last_error = exc
-                status = _engine_status(name)
+                status = _client_engine_status(client, name)
                 exc_name = type(exc).__name__
                 if exc_name == "RatelimitException" or status in (202, 403, 429):
                     return [], "throttled", status
                 if exc_name == "TimeoutException":
                     return [], "timeout", status
                 if exc_name == "DDGSException" and _DDGS_EMPTY_SWEEP in str(exc):
+                    # An empty sweep with a non-200 status is an engine
+                    # failure, not a genuine no-results.
+                    if status is not None and status != 200:
+                        return [], "error", status
                     return [], "empty", status
                 return [], "error", status
-            status = _engine_status(name)
+            status = _client_engine_status(client, name)
             if found:
                 return found, None, status
             if status in (202, 403, 429):
                 return [], "throttled", status
+            if status is not None and status != 200:
+                return [], "error", status
             return [], "empty", status
 
+        accept = max(1, max_results)
         results, error_kinds, tried = orchestrate(
             candidates,
             run_engine,
@@ -3020,6 +3057,9 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
             engine_timeout_s=engine_timeout,
             is_wikipedia=_is_wikipedia_result,
             debug_log=debug_log,
+            accept_results=accept,
+            # Grace minimum scales with the ask: 5 -> 3, 10 -> 6, 1 -> 1.
+            min_results=max(1, -(-accept * 3 // 5)),
         )
     except Exception as exc:  # noqa: BLE001 - classified below / Wikipedia fallback
         last_error = exc
@@ -3031,7 +3071,14 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
                 fallback_timeout = min(remaining, 5.0)
                 fallback_deadline = time.monotonic() + fallback_timeout
                 results = _usable_search_results(
-                    _wikipedia_search(query, max_results, fallback_timeout, fallback_deadline)
+                    _wikipedia_search(
+                        query,
+                        max_results,
+                        fallback_timeout,
+                        fallback_deadline,
+                        proxy=proxy,
+                        region=region,
+                    )
                 )
                 wikipedia_fallback = bool(results)
             except Exception:
@@ -3045,20 +3092,17 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
                 "rate limiting this machine right now. Wait a few minutes "
                 'before searching again, or read a known page directly with {"url": "<URL>"}.'
             )
-        if error_kinds and (
-            "throttled" in error_kinds
-            or "timeout" in error_kinds
-            or all(kind == "empty" for kind in error_kinds)
-        ):
-            # An empty/throttled sweep across engines is how rate limiting
-            # surfaces; say so honestly instead of claiming no matches.
-            if len(error_kinds) >= 2 or "throttled" in error_kinds or "timeout" in error_kinds:
-                return THROTTLED, (
-                    "Search returned no results: the search engines are "
-                    "likely rate limiting this machine (or the query has no "
-                    "matches). Wait a moment before searching again, simplify "
-                    'the query, or read a known page directly with {"url": "<URL>"}.'
-                )
+        if error_kinds and ("throttled" in error_kinds or "timeout" in error_kinds):
+            # Only a status signal (429/403/202) or a timeout classifies
+            # as throttling. Engines that answered 200 with no results
+            # are a genuine no-results, however many of them there were.
+            return THROTTLED, (
+                "Search returned no results: the search engines are "
+                "rate limiting this machine or not responding. Wait a "
+                "moment before searching again, simplify the query, or "
+                'read a known page directly with {"url": "<URL>"}.'
+            )
+        if error_kinds and all(kind == "empty" for kind in error_kinds):
             return EMPTY, EMPTY_SEARCH_RESULTS[0]
         if last_error is not None:
             name = type(last_error).__name__
@@ -3107,7 +3151,8 @@ def _web_search_impl(
     Search calls run through an adaptive throttle, a short TTL cache, and a
     hard time budget (see `governor.py`) so a burst never trips the search
     engines' bot limits or the MCP client's request timeout. Engines are
-    hedged one backend at a time behind a circuit breaker (see `_search.py`).
+    single-backend calls, hedged concurrently behind a circuit breaker
+    (see `_search.py`).
     URL fetches go through admission control and a document cache (see
     `fetch_page_text`). If `url` is provided, fetches that page directly
     instead of searching.
@@ -3142,11 +3187,19 @@ def _web_search_impl(
         )
     if not query.strip():
         return "No query provided."
-    cache_key = normalize_query_key(query, max_results)
-    # The tiered sweep shares one deadline; cap it at the governor's hard
-    # budget so tiers + Wikipedia fallback finish inside it instead of being
-    # cut off by it.
-    search_timeout = timeout if timeout is None else max(1, min(timeout, governor.budget_s))
+    cache_key = normalize_query_key(
+        query,
+        max_results,
+        region=_search_region(),
+        safesearch=_search_safesearch(),
+        proxy=env_raw("PROXY") or "",
+    )
+    # The hedged sweep shares one deadline; cap it at the governor's hard
+    # budget so engines + Wikipedia fallback finish inside it instead of
+    # being cut off by it. No explicit timeout means the budget itself.
+    search_timeout = (
+        governor.budget_s if timeout is None else max(1, min(timeout, governor.budget_s))
+    )
     return governor.run_search(
         lambda: _raw_search(query, max_results, search_timeout), cache_key
     )
