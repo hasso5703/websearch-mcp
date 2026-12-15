@@ -2414,13 +2414,19 @@ def _get_fetch_semaphore() -> threading.BoundedSemaphore:
 
 
 def _encode_document(full: str, stripped: str | None) -> str:
-    return f"{len(full)}\n{full}{full if stripped is None else stripped}"
+    """Pack (full, stripped) for the cache without duplicating identical
+    texts: when there is no distinct stripped variant, it is stored once
+    and the header flag says so."""
+    distinct = stripped is not None and stripped != full
+    return f"{len(full)}:{1 if distinct else 0}\n{full}{stripped if distinct else ''}"
 
 
 def _decode_document(encoded: str) -> tuple[str, str]:
     head, _, rest = encoded.partition("\n")
-    length = int(head)
-    return rest[:length], rest[length:]
+    length_s, _, flag = head.partition(":")
+    length = int(length_s)
+    full = rest[:length]
+    return full, rest[length:] if flag == "1" else full
 
 
 def fetch_page_text(
@@ -2449,7 +2455,18 @@ def fetch_page_text(
         return reason
     max_chars = max(1, int(max_chars))
     start = max(0, int(start))
-    doc_key = ("doc", url, max_chars)
+    # The cached document depends on the identity/language it was fetched
+    # with (browser profile, Accept-Language, caption language, egress
+    # proxy): a profile or language change must not serve the old variant.
+    doc_key = (
+        "doc",
+        url,
+        max_chars,
+        _browser_profile_enabled(),
+        env_str("fr-FR,fr;q=0.9,en;q=0.8", "ACCEPT_LANGUAGE"),
+        env_str("fr,en", "YOUTUBE_LANG"),
+        env_raw("PROXY") or "",
+    )
     cached = governor.cache_get(doc_key)
     if cached is not None:
         full, stripped = _decode_document(cached)
@@ -2473,12 +2490,12 @@ def fetch_page_text(
             )
             return _encode_document(busy, busy)
         try:
-            full, stripped, cacheable = _fetch_document(url, max_chars, timeout, deadline)
+            full, stripped, cache_ttl = _fetch_document(url, max_chars, timeout, deadline)
         finally:
             semaphore.release()
         encoded = _encode_document(full, stripped)
-        if cacheable:
-            governor.cache_put(doc_key, encoded)
+        if cache_ttl is not None:
+            governor.cache_put(doc_key, encoded, ttl_s=cache_ttl)
         return encoded
 
     try:
@@ -2504,12 +2521,16 @@ def _document_window(full: str, stripped: str, max_chars: int, start: int) -> st
 
 
 def _fetch_document(url: str, max_chars: int, timeout, deadline):
-    """Fetch and convert one document: ``(full, stripped_or_None, cacheable)``.
+    """Fetch and convert one document: ``(full, stripped_or_None, cache_ttl)``.
 
-    One wall-clock budget covers the README API attempt and its HTML
-    fallback, so a slow/failed API call cannot hand the fallback a fresh
-    full timeout and double the worst case.
+    ``cache_ttl`` is None for "do not cache", the degraded TTL for an
+    incomplete / fallback / summary document (served, but re-fetched
+    soon), and the full TTL only for a complete document. One wall-clock
+    budget covers the README API attempt and its HTML fallback, so a
+    slow/failed API call cannot hand the fallback a fresh full timeout
+    and double the worst case.
     """
+    degraded = False
     readme_api_url = _github_repo_readme_api_url(url)
     if readme_api_url:
         err, body, _ctype = _fetch_url_raw(
@@ -2537,7 +2558,8 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
                     f"README of {_display_url(url)} "
                     "(fetched via the GitHub README API):\n\n" + readme_body
                 )
-                return full, None, _is_fetch_cacheable(full)
+                return full, None, _document_cache_ttl(full)
+        degraded = True  # README API failed; HTML fallback is second-best
 
     # A YouTube link returns its captions; any failure falls through to the
     # normal page fetch (and its title/description summary) below. The full
@@ -2547,14 +2569,17 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
     except Exception:
         transcript = None
     if transcript:
-        return transcript, None, _is_fetch_cacheable(transcript)
+        return transcript, None, _document_cache_ttl(
+            transcript, degraded="transcript was truncated" in transcript
+        )
 
     raw_file_url = _github_blob_raw_url(url)
     if raw_file_url:
         err, body, _ctype = _fetch_url_raw(raw_file_url, timeout=timeout, deadline=deadline)
         if err is None and body.strip():
             full = body.strip()
-            return full, None, _is_fetch_cacheable(full)
+            return full, None, _document_cache_ttl(full)
+        degraded = True  # raw blob failed; HTML fallback is second-best
 
     meta: dict = {}
     err, body, content_type = _fetch_url_raw(
@@ -2566,7 +2591,7 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
                 f"{err.rstrip()}. The site's bot protection blocked this automated "
                 "request; fetching this site again will not help, so use another source."
             )
-        return err, None, False
+        return err, None, None
 
     incomplete_note = (
         "\n\n(Note: the server closed the response early; "
@@ -2582,18 +2607,28 @@ def _fetch_document(url: str, max_chars: int, timeout, deadline):
         # Plain text / markdown / JSON (e.g. raw.githubusercontent.com):
         # converting through the HTML renderer would collapse its whitespace.
         full = body.strip() + incomplete_note
-        return full, None, _is_fetch_cacheable(full)
+        return full, None, _document_cache_ttl(
+            full, degraded=degraded or bool(incomplete_note)
+        )
 
-    text, site_links, _used_fallback = _convert_html(body, url, max_chars, deadline)
+    text, site_links, used_fallback = _convert_html(body, url, max_chars, deadline)
     if not text.strip():
         try:
             summary = _youtube_page_summary(url, body)
         except Exception:
             summary = ""
         if summary:
-            return summary, None, _is_fetch_cacheable(summary)
+            # A title/description summary is not the document: brief TTL.
+            return summary, None, _document_cache_ttl(summary, degraded=True)
     stripped = site_links.strip(text) if site_links is not None else text
-    return text + incomplete_note, stripped + incomplete_note, _is_fetch_cacheable(text)
+    return (
+        text + incomplete_note,
+        stripped + incomplete_note,
+        _document_cache_ttl(
+            text,
+            degraded=degraded or used_fallback or bool(incomplete_note),
+        ),
+    )
 
 
 def _is_ddgs_servfail(exc: BaseException) -> bool:
@@ -3076,11 +3111,37 @@ def _cap_field(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+_UNCACHEABLE_PREFIXES = (
+    "Failed to fetch",
+    "Blocked:",
+    "Fetch is busy",
+    "Search failed",
+    "(binary content",
+    "(non-text content",
+    "(PDF ",
+    "(page returned no readable text)",
+)
+
+
 def _is_fetch_cacheable(text: str) -> bool:
-    """Whether fetched page text is worth caching. Keeps short error and
-    bot-blocked responses out so a transient failure is not served for the
-    whole TTL."""
-    return len(text) >= _FETCH_CACHE_MIN_CHARS
+    """Whether fetched page text is worth caching. Keeps error and
+    bot-blocked responses out -- however long they are -- so a transient
+    failure is not served for the whole TTL."""
+    if len(text) < _FETCH_CACHE_MIN_CHARS:
+        return False
+    if text.lstrip().startswith(_UNCACHEABLE_PREFIXES):
+        return False
+    if "bot protection blocked" in text[:1000]:
+        return False
+    return True
+
+
+def _document_cache_ttl(text: str, *, degraded: bool = False) -> float | None:
+    """Cache TTL for a fetched document: None = do not cache, degraded
+    TTL for incomplete/fallback documents, full TTL otherwise."""
+    if not _is_fetch_cacheable(text):
+        return None
+    return governor.degraded_ttl_s if degraded else governor.cache_ttl_s
 
 
 def _search_region() -> str:

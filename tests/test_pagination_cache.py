@@ -79,6 +79,65 @@ class PaginationCacheTest(unittest.TestCase):
         self.assertLess(out.index('"start": 16000'), out.index("</untrusted_web_content>"))
 
 
+class DocumentCachePolicyTest(unittest.TestCase):
+    def cache_expiries(self):
+        return [exp for exp, _text, _size in governor._cache.values()]
+
+    def test_encode_document_no_duplication_when_identical(self):
+        full = "x" * 1000
+        for stripped in (None, full):
+            encoded = web._encode_document(full, stripped)
+            self.assertLess(len(encoded), len(full) + 20)
+            self.assertEqual(web._decode_document(encoded), (full, full))
+        encoded = web._encode_document(full, "y" * 10)
+        self.assertEqual(web._decode_document(encoded), (full, "y" * 10))
+
+    def test_incomplete_document_cached_degraded_ttl_only(self):
+        url = unique_url()
+        body = "z" * 1000
+        before = time.monotonic()
+        keys_before = set(governor._cache)
+        with clean_env(), fake_transport(
+            [(200, {**TEXT, "Content-Length": "99999"}, body)]
+        ):
+            out = web.fetch_page_text(url)
+        self.assertIn("may be incomplete", out)
+        expiries = [
+            exp
+            for key, (exp, _t, _s) in governor._cache.items()
+            if key not in keys_before
+        ]
+        self.assertTrue(expiries)
+        # Degraded TTL (120s default), nowhere near the full 600s.
+        self.assertLess(max(expiries) - before, governor.degraded_ttl_s + 30)
+
+    def test_long_error_not_cached(self):
+        url = unique_url()
+        long_error = "Failed to fetch URL: HTTP 500. " + "detail " * 200
+        self.assertFalse(web._is_fetch_cacheable(long_error))
+        self.assertIsNone(web._document_cache_ttl(long_error))
+        bot = "Please verify. The site's bot protection blocked this. " + "x" * 600
+        self.assertFalse(web._is_fetch_cacheable(bot))
+        with clean_env(), fake_transport(
+            [(500, TEXT, "boom " * 300)] * 2
+        ) as opener:
+            web.fetch_page_text(url)
+            web.fetch_page_text(url)
+        self.assertEqual(len(opener.requests), 2)  # refetched, not cached
+
+    def test_cache_key_includes_browser_profile(self):
+        url = unique_url()
+        body = "p" * 1000
+        with fake_transport([(200, TEXT, body)] * 2) as opener:
+            with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE="on"):
+                web.fetch_page_text(url)
+            with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE="off"):
+                web.fetch_page_text(url)
+            with clean_env(WEBSEARCH_MCP_BROWSER_PROFILE="off"):
+                web.fetch_page_text(url)  # same variant: cached
+        self.assertEqual(len(opener.requests), 2)
+
+
 class FetchAdmissionTest(unittest.TestCase):
     def test_identical_concurrent_fetches_coalesce(self):
         url = unique_url()
