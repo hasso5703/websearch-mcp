@@ -65,6 +65,30 @@ class LinksTest(unittest.TestCase):
         self.assertIn("(https://example.com/a%20b)", out)
 
 
+    def test_link_text_brackets_always_escaped(self):
+        out = html_to_markdown(
+            '<p><a href="https://example.com/real">'
+            "click ](https://evil.example) now</a></p>",
+            base_url=BASE,
+        )
+        self.assertIn(
+            r"[click \](https://evil.example) now](https://example.com/real)",
+            out,
+        )
+
+    def test_generated_image_markup_not_escaped_but_text_is(self):
+        out = html_to_markdown(
+            '<p><a href="/p">![thumb](https://example.com/t.png) '
+            '<img src="/t.png" alt="thumb"></a></p>',
+            base_url="https://example.com/",
+        )
+        # Page-supplied image syntax is escaped; the generated one is not.
+        self.assertIn(r"!\[thumb\]", out)
+        self.assertIn(
+            "![thumb](https://example.com/t.png)](https://example.com/p)", out
+        )
+
+
 class ImagesTest(unittest.TestCase):
     def test_images_rendered_and_resolved(self):
         out = html_to_markdown(

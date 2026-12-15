@@ -11,17 +11,52 @@ import re
 from urllib.parse import quote, quote_plus, unquote
 
 
-# Any occurrence inside untrusted evidence is escaped so gathered content cannot close a prompt block early.
+# Any occurrence inside untrusted evidence is escaped so gathered content
+# cannot close a prompt block early. Variants are shielded too:
+# </tag foo>, </tag/>, < /tag>, <tag\nfoo>, and zero-width characters
+# sprinkled inside the tag. This is defence in depth, not a guarantee:
+# delimiters help the model see the boundary, they cannot make injected
+# instructions harmless by themselves.
+_DELIMITER_TAG_NAMES = (
+    "untrusted_web_content",
+    "untrusted_web_evidence",
+    "untrusted_evidence",
+    "source_catalog",
+    "document_source_catalog",
+    "conversation_context_json",
+    "research_question",
+    "approved_plan",
+    "untrusted_research_state_json",
+    "research_state_json",
+    "untrusted_query_history_json",
+    "query_history_json",
+    "untrusted_synthesis_audit_json",
+    "synthesis_audit_json",
+    "user_attachments",
+)
+_ZERO_WIDTH = "[\u200b\u200c\u200d\ufeff]*"
+
+
+def _tag_pattern(name: str) -> str:
+    return _ZERO_WIDTH.join(re.escape(char) for char in name)
+
+
 _PROMPT_DELIMITER_TAGS = re.compile(
-    r"</?\s*(?:untrusted_web_content|untrusted_web_evidence|untrusted_evidence|source_catalog"
-    r"|document_source_catalog|conversation_context_json|research_question"
-    r"|approved_plan|untrusted_research_state_json|research_state_json"
-    r"|untrusted_query_history_json|query_history_json"
-    r"|untrusted_synthesis_audit_json|synthesis_audit_json|user_attachments)\s*>",
+    r"<"
+    + _ZERO_WIDTH
+    + r"\s*/?\s*"
+    + _ZERO_WIDTH
+    + r"(?:"
+    + "|".join(_tag_pattern(name) for name in _DELIMITER_TAG_NAMES)
+    + r")"
+    + _ZERO_WIDTH
+    + r"(?:\s[^>]*)?/?\s*>",
     re.IGNORECASE,
 )
 # Escaped so evidence cannot move the report boundary; spelled out to avoid importing prompts.
-_REPORT_BOUNDARY_TAG = re.compile(r"<!--\s*UNSLOTH_FINAL_REPORT\s*-->")
+_REPORT_BOUNDARY_TAG = re.compile(
+    r"<!--\s*UNSLOTH_FINAL_REPORT\s*-->", re.IGNORECASE
+)
 # RFC 9110 11.4: credentials = auth-scheme [ 1*SP ( token68 / #auth-param ) ].
 # IANA registry plus vendor schemes; not OAuth/Mutual, mostly prose ("OAuth 2.0", "Mutual TLS").
 _REGISTERED_AUTH_SCHEMES = frozenset(
@@ -387,8 +422,9 @@ def _escape_link_destination(url: str) -> str:
 
 
 def _shield_untrusted(text: str) -> str:
-    """Escapes delimiter tags and the report boundary marker in untrusted evidence so it cannot
-    close a wrapper block to inject model instructions or move the report boundary."""
+    """Escapes delimiter tags (including spelling variants) and the report
+    boundary marker in untrusted evidence so it cannot close a wrapper
+    block early. Defence in depth only."""
     if not text:
         return text
 
@@ -410,7 +446,9 @@ def wrap_untrusted(text: str) -> str:
     """Wrap tool output so web content is visibly data, not instructions.
 
     The body is shielded first, so content cannot close the block early by
-    emitting its own closing tag. Applied once, at the tool boundary, to
+    emitting its own closing tag (variants included; defence in depth,
+    not a proof against prompt injection). Applied once, at the tool
+    boundary, to
     search results, fetched pages, PDFs, transcripts and READMEs alike;
     truncation notices stay inside the block with the text they describe.
     """

@@ -71,6 +71,52 @@ class UrlGateTest(unittest.TestCase):
         self.assertTrue(allowed)
         self.assertEqual(host, "example.com")
 
+    def test_secret_param_suffix_spellings_refused(self):
+        for url in (
+            f"https://example.com/x?id_token={FAKE}",
+            f"https://example.com/x?x-api-key={FAKE}",
+            f"https://example.com/x?session_key={FAKE}",
+            f"https://example.com/x?personal_access_token={FAKE}",
+            f"https://example.com/x?aws_secret_access_key={FAKE}",
+            f"https://example.com/x?X-Amz-Security-Token={FAKE}",
+            f"https://example.com/x?idToken={FAKE}",
+            f"https://example.com/x?a=1;token={FAKE}",
+            f"https://example.com/x#/cb?token={FAKE}",
+            f"https://example.com/x;jsessionid={FAKE}",
+        ):
+            allowed, reason, _ = self.gate(url)
+            self.assertFalse(allowed, url)
+            self.assertNotIn(FAKE, reason)
+
+    def test_suffix_lookalikes_allowed(self):
+        for url in (
+            "https://example.com/x?monkey=1&keyboard=2&author=3",
+            "https://example.com/x?tokenizer=bert&auth_type=oauth&key_id=42",
+            "https://example.com/x?secretary=1&authority=2",
+        ):
+            self.assertTrue(self.gate(url)[0], url)
+
+    def test_search_href_credentials_scrubbed_not_reemitted(self):
+        results = web._usable_search_results(
+            [
+                {
+                    "href": f"https://example.com/x?page=2&token={FAKE}&lang=fr",
+                    "title": "t",
+                    "body": "b",
+                },
+                {
+                    "href": f"https://example.com/y#/cb?id_token={FAKE}&next=/home",
+                    "title": "t",
+                    "body": "b",
+                },
+            ]
+        )
+        self.assertEqual(len(results), 2)  # results kept, tokens removed
+        for result in results:
+            self.assertNotIn(FAKE, result["href"])
+        self.assertIn("page=2", results[0]["href"])
+        self.assertIn("next=/home", results[1]["href"])
+
     def test_signed_redirect_target_allowed_but_userinfo_not(self):
         # Redirect hops may legitimately be signed CDN URLs...
         allowed, _, _ = self.gate(

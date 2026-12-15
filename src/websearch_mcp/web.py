@@ -887,34 +887,148 @@ _MAX_URL_CHARS = 8192
 # holding one is refused before fetch or cache, so the secret is never sent
 # onward, stored, or echoed. Server redirect targets are exempt (signed CDN
 # URLs are how downloads work); their values are never echoed either.
+# Matching is by suffix on the name's word parts, not only exact names:
+# id_token, x-api-key, session_key, personal_access_token,
+# aws_secret_access_key and X-Amz-Security-Token are all credential
+# parameters, while monkey/keyboard/author/tokenizer are not.
 _SECRET_PARAM_NAMES = frozenset(
     {
         "apikey", "accesstoken", "authtoken", "bearertoken", "refreshtoken",
-        "sessiontoken", "sessionid", "clientsecret", "privatekey", "secretkey",
-        "awsaccesskeyid", "xamzsignature", "xamzcredential", "xgoogsignature",
+        "sessiontoken", "sessionid", "sessionkey", "clientsecret",
+        "privatekey", "secretkey", "accesskey", "secretaccesskey",
+        "signingkey", "encryptionkey", "idtoken", "personaccesstoken",
+        "personalaccesstoken", "securitytoken", "session", "cookie",
+        "sessioncookie", "setcookie",
+        "awsaccesskeyid", "xamzsignature", "xamzcredential",
+        "xamzsecuritytoken", "xgoogsignature",
         "token", "sig", "sid", "jwt", "key", "secret", "signature", "auth",
         "authorization", "password", "passwd", "pwd",
     }
 )
+# A name whose last word part is one of these carries a credential
+# (id_token, refresh-token, client.secret, user_session, ...).
+_SECRET_SUFFIX_PARTS = frozenset(
+    {
+        "token", "secret", "password", "passwd", "pwd", "signature", "sig",
+        "sid", "jwt", "auth", "authorization", "credential", "credentials",
+        "cookie", "session",
+    }
+)
+# Concatenated suffixes for camelCase / separator-less spellings
+# (idToken, clientSecret, securityToken). Bare "key"/"auth" are excluded
+# here so monkey/oauth-style words do not match by accident; "key" is
+# handled by word parts below.
+_SECRET_SUFFIX_JOINED = (
+    "token", "secret", "password", "signature", "credential", "apikey",
+    "accesskey", "privatekey", "sessionid", "sessionkey", "authorization",
+)
+# Word parts that make a trailing "key" a credential (x-api-key,
+# aws_secret_access_key, session_key), unlike monkey or keyboard.
+_SECRET_KEY_QUALIFIERS = frozenset(
+    {
+        "api", "access", "secret", "private", "session", "auth", "client",
+        "signing", "encryption", "master", "aws", "x",
+    }
+)
+_ZERO_WIDTH_RE = re.compile("[\u200b\u200c\u200d\ufeff]")
+
+
+def _param_name_parts(name: str) -> list[str]:
+    from urllib.parse import unquote_plus
+
+    decoded = _ZERO_WIDTH_RE.sub("", unquote_plus(name))
+    decoded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", decoded)
+    decoded = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", decoded)
+    return [part.lower() for part in re.split(r"[^A-Za-z0-9]+", decoded) if part]
+
+
+def _is_secret_param_name(name: str) -> bool:
+    parts = _param_name_parts(name)
+    if not parts:
+        return False
+    normalized = "".join(parts)
+    if normalized in _SECRET_PARAM_NAMES:
+        return True
+    if parts[-1] in _SECRET_SUFFIX_PARTS:
+        return True
+    if parts[-1] == "key" and len(parts) > 1 and any(
+        part in _SECRET_KEY_QUALIFIERS for part in parts[:-1]
+    ):
+        return True
+    return normalized.endswith(_SECRET_SUFFIX_JOINED)
 
 
 def _secret_param_name(url: str) -> str | None:
-    """Name of a credential-like query/fragment parameter, else None."""
-    from urllib.parse import parse_qsl, unquote_plus, urlparse
+    """Name of a credential-like query/fragment parameter, else None.
+
+    Separators: ``&`` and ``;`` in the query, ``#token=...`` and the
+    SPA-callback form ``#/cb?token=...`` in the fragment, and matrix
+    parameters (``;jsessionid=...``) in the path.
+    """
+    from urllib.parse import parse_qsl, urlsplit
 
     try:
-        parsed = urlparse(url)
+        # urlsplit, not urlparse: urlparse would peel matrix parameters
+        # off the path into .params and hide them from the scan.
+        parsed = urlsplit(url)
     except ValueError:
         return None
     parts = [parsed.query]
     if "=" in parsed.fragment:
+        if "?" in parsed.fragment:
+            parts.append(parsed.fragment.split("?", 1)[1])
         parts.append(parsed.fragment)
+    if ";" in parsed.path and "=" in parsed.path:
+        parts.append(parsed.path.split(";", 1)[1])
     for part in parts:
-        for name, _value in parse_qsl(part, keep_blank_values=True):
-            normalized = re.sub(r"[^a-z0-9]", "", unquote_plus(name).lower())
-            if normalized in _SECRET_PARAM_NAMES:
+        for name, _value in parse_qsl(
+            part.replace(";", "&"), keep_blank_values=True
+        ):
+            if _is_secret_param_name(name):
                 return re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or "credential"
     return None
+
+
+def _scrub_href_credentials(href: str) -> str:
+    """Href with credential parameters removed, other parameters kept.
+
+    Search-result hrefs are re-emitted to the model (and may be fetched
+    next), so a token an engine put in a result URL must not ride along.
+    The result itself is kept; only the credential parameters go.
+    """
+    if _secret_param_name(href) is None:
+        return href
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parsed = urlsplit(href)
+    except ValueError:
+        return href
+
+    def scrub_pairs(query: str) -> str:
+        kept = []
+        for pair in re.split(r"[&;]", query):
+            if not pair:
+                continue
+            name = pair.split("=", 1)[0]
+            if not _is_secret_param_name(name):
+                kept.append(pair)
+        return "&".join(kept)
+
+    query = scrub_pairs(parsed.query)
+    fragment = parsed.fragment
+    if "?" in fragment:
+        prefix, _, frag_query = fragment.partition("?")
+        scrubbed = scrub_pairs(frag_query)
+        fragment = prefix + ("?" + scrubbed if scrubbed else "")
+    elif "=" in fragment:
+        fragment = scrub_pairs(fragment)
+    path = parsed.path
+    if ";" in path and "=" in path:
+        base, _, matrix = path.partition(";")
+        scrubbed = scrub_pairs(matrix)
+        path = base + (";" + scrubbed if scrubbed else "")
+    return urlunsplit((parsed.scheme, parsed.netloc, path, query, fragment))
 
 
 def _display_url(url: str) -> str:
@@ -3087,9 +3201,11 @@ def _usable_search_results(results):
         href = str(r.get("href") or "").strip()
         if len(href) > 2048:
             continue
+        # Never re-emit a credential an engine put in a result href.
+        href = _scrub_href_credentials(href)
         if not _check_url_access(href, initial=False)[0]:
             continue
-        usable.append(r)
+        usable.append({**r, "href": href})
     return usable
 
 

@@ -1264,6 +1264,15 @@ class _MarkdownRenderer(HTMLParser):
         self._link_header_chars: int = 0
         self._link_open_state: tuple = ()
         self._closed_link_for: bool = False
+        # websearch-mcp: generated image markup inside a link is carried
+        # as a nonce placeholder, so _finish_link can escape every
+        # bracket in page-supplied link text without breaking the
+        # [![alt](src)](href) markup it generated itself.
+        self._generated_markup: dict[int, str] = {}
+        self._generated_nonce = secrets.token_hex(8)
+        self._generated_re = re.compile(
+            rf"\x00{self._generated_nonce}:(\d+)\x00"
+        )
 
         self._list_stack: list[str] = []  # "ul" or "ol"
         self._ol_counter: list[int] = []
@@ -1685,9 +1694,29 @@ class _MarkdownRenderer(HTMLParser):
         ) and len(self._link_open_state) == len(now)
 
     # Link text helper: normalize whitespace so block content in <a> stays single-line.
+    def _emit_generated(self, markup: str) -> None:
+        """Emit renderer-generated markup; inside a link it travels as a
+        placeholder so link-text bracket escaping cannot touch it."""
+        if self._in_link:
+            index = len(self._generated_markup)
+            self._generated_markup[index] = markup
+            self._emit(f"\x00{self._generated_nonce}:{index}\x00")
+        else:
+            self._emit(markup)
+
+    def _restore_generated(self, text: str) -> str:
+        if not self._generated_markup or "\x00" not in text:
+            return text
+        return self._generated_re.sub(
+            lambda m: self._generated_markup.get(int(m.group(1)), ""), text
+        )
+
     def _finish_link(self) -> None:
-        text = re.sub(r"\s+", " ", "".join(self._link_text_parts)).strip()
-        heading_text = re.sub(r"\s+", " ", "".join(self._link_heading_parts)).strip()
+        raw_text = re.sub(r"\s+", " ", "".join(self._link_text_parts)).strip()
+        text = self._restore_generated(raw_text)
+        heading_text = self._restore_generated(
+            re.sub(r"\s+", " ", "".join(self._link_heading_parts)).strip()
+        )
         href = self._link_href or ""
         self._in_link = False
         self._link_text_parts = []
@@ -1700,14 +1729,20 @@ class _MarkdownRenderer(HTMLParser):
         # websearch-mcp: resolve relative hrefs, neutralize non-allowlisted
         # schemes (text only), escape the destination.
         resolved = _resolve_destination(href, self._base_url) if href else None
+        # Always escape brackets (and backslashes, so a page-supplied
+        # "\\]" cannot close the text) in page-supplied link text:
+        # "click ](https://evil)" must not inject a second link. Only
+        # generated image markup, carried as placeholders, is exempt.
+        shown = self._restore_generated(
+            raw_text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+        )
         if resolved and text:
-            shown = text if "](" in text else text.replace("[", "\\[").replace("]", "\\]")
             link = f"[{shown}]({_escape_destination(resolved)})"
             if self._site_links is not None and not self._inline_code_depth:
                 link = self._site_links.note(link, text, resolved)
             self._emit(link)
         elif text:
-            self._emit(text)
+            self._emit(shown)
         self._emit_as_heading = False
         if partial and self._header_stack:
             frame = self._header_stack[-1]
@@ -2361,10 +2396,12 @@ class _MarkdownRenderer(HTMLParser):
             if resolved:
                 shown_alt = _escape_alt_text(alt or "")
                 self._count_header_text(alt or "")
-                self._emit(f"![{shown_alt}]({_escape_destination(resolved)})")
+                self._emit_generated(
+                    f"![{shown_alt}]({_escape_destination(resolved)})"
+                )
             elif alt and alt.strip():
                 self._count_header_text(alt)
-                self._emit(f"[image: {_escape_alt_text(alt)}]")
+                self._emit_generated(f"[image: {_escape_alt_text(alt)}]")
 
     def handle_endtag(self, tag: str) -> None:
         if self._record is not None:
