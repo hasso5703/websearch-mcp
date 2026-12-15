@@ -38,7 +38,7 @@ import zlib
 from html.parser import HTMLParser
 
 from ._env import env_bool, env_float, env_int, env_str
-from .governor import EMPTY, ERROR, OK, THROTTLED, governor
+from .governor import DEGRADED, EMPTY, ERROR, OK, THROTTLED, governor, normalize_query_key
 
 logger = logging.getLogger(__name__)
 
@@ -631,8 +631,18 @@ def _sniff_meta_charset(head: bytes, content_type: str) -> str | None:
         is_xml = prolog is not None
         is_html = not is_xml and _looks_like_html(head.decode("latin-1"))
     if is_html:
+        inert = None
         for tag in _HTML_TAG_RE.finditer(head):
-            if (tag.group(1) or b"").lower() != b"meta":
+            name = (tag.group(1) or b"").lower()
+            # A <meta> spelled inside script/style text is not a declaration.
+            if inert is not None:
+                if tag.group(0).lower().startswith(b"</" + inert):
+                    inert = None
+                continue
+            if name in (b"script", b"style") and tag.group(0)[:2] != b"</":
+                inert = name
+                continue
+            if name != b"meta":
                 continue
             attrs = {}
             for name, *values in _META_ATTR_RE.findall(tag.group(2)):
@@ -859,26 +869,110 @@ def _normalize_url_scheme(url: str) -> str:
     return "https://" + rest
 
 
-def _check_url_access(url: str) -> tuple[bool, str, str]:
-    """Scheme/host gate standing in for Studio's website-policy check.
+_MAX_URL_CHARS = 8192
+# Query/fragment parameter names that carry credentials. A user-supplied URL
+# holding one is refused before fetch or cache, so the secret is never sent
+# onward, stored, or echoed. Server redirect targets are exempt (signed CDN
+# URLs are how downloads work); their values are never echoed either.
+_SECRET_PARAM_NAMES = frozenset(
+    {
+        "apikey", "accesstoken", "authtoken", "bearertoken", "refreshtoken",
+        "sessiontoken", "sessionid", "clientsecret", "privatekey", "secretkey",
+        "awsaccesskeyid", "xamzsignature", "xamzcredential", "xgoogsignature",
+        "token", "sig", "sid", "jwt", "key", "secret", "signature", "auth",
+        "authorization", "password", "passwd", "pwd",
+    }
+)
 
-    Returns ``(allowed, reason_or_empty, hostname)``. Studio filters against
-    per-run allow/block domain lists here; a standalone server only enforces
-    the scheme and a parseable host/port.
-    """
+
+def _secret_param_name(url: str) -> str | None:
+    """Name of a credential-like query/fragment parameter, else None."""
+    from urllib.parse import parse_qsl, unquote_plus, urlparse
+
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    parts = [parsed.query]
+    if "=" in parsed.fragment:
+        parts.append(parsed.fragment)
+    for part in parts:
+        for name, _value in parse_qsl(part, keep_blank_values=True):
+            normalized = re.sub(r"[^a-z0-9]", "", unquote_plus(name).lower())
+            if normalized in _SECRET_PARAM_NAMES:
+                return re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or "credential"
+    return None
+
+
+def _display_url(url: str) -> str:
+    """URL safe to echo: scheme/host/path only, never query or userinfo."""
     from urllib.parse import urlparse
 
     try:
         parsed = urlparse(url)
+    except ValueError:
+        return "(URL)"
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return f"{parsed.scheme}://{netloc}{parsed.path[:200]}"
+
+
+def _check_url_access(url: str, *, initial: bool = True) -> tuple[bool, str, str]:
+    """Scheme/host/port/credential gate for a fetch target.
+
+    Returns ``(allowed, reason_or_empty, hostname)``. ``initial`` marks the
+    user-supplied URL: only it is refused for credential-like parameters
+    (redirect targets may legitimately be signed). Userinfo, nonstandard
+    ports (opt-in via WEBSEARCH_MCP_ALLOW_NONSTANDARD_PORTS=1) and overlong
+    URLs are refused at every hop. Messages never echo the URL itself.
+    """
+    from urllib.parse import urlparse
+
+    if len(url) > _MAX_URL_CHARS:
+        return False, f"Blocked: URL is over {_MAX_URL_CHARS} characters.", ""
+    try:
+        parsed = urlparse(url)
         scheme = parsed.scheme
         hostname = parsed.hostname
-        parsed.port  # raises ValueError on an out-of-range port
-    except ValueError as e:
-        return False, f"Blocked: malformed URL ({e}).", ""
+        port = parsed.port  # raises ValueError on an out-of-range port
+        userinfo = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        return False, "Blocked: malformed URL.", ""
     if scheme not in ("http", "https"):
-        return False, f"Blocked: only http/https URLs are allowed (got {scheme!r}).", ""
+        return False, "Blocked: only http/https URLs are allowed.", ""
     if not hostname:
         return False, "Blocked: URL is missing a hostname.", ""
+    if userinfo:
+        return (
+            False,
+            "Blocked: URLs with embedded credentials (user:password@host) "
+            "are not fetched; remove the credentials and retry.",
+            "",
+        )
+    if port is not None and port != (443 if scheme == "https" else 80):
+        if not env_bool(False, "ALLOW_NONSTANDARD_PORTS"):
+            return (
+                False,
+                f"Blocked: nonstandard port {port} is not fetched by default; "
+                "set WEBSEARCH_MCP_ALLOW_NONSTANDARD_PORTS=1 to allow it.",
+                "",
+            )
+    if initial:
+        secret = _secret_param_name(url)
+        if secret is not None:
+            return (
+                False,
+                f"Blocked: the URL contains a credential-like parameter "
+                f"({secret}), which is never fetched or cached. Remove it "
+                "and retry, or use a public URL for the same page.",
+                "",
+            )
     return True, "", hostname
 
 
@@ -932,9 +1026,10 @@ def _host_problem(hostname: str) -> str | None:
         ip = None
     if ip is not None:
         public = ip.is_global and not (ip.is_private or ip.is_reserved or ip.is_multicast)
-        return None if public else f"{host} is not a public address"
+        # No address echoed back: the message must not confirm what resolved.
+        return None if public else "the address is not a public address"
     if host == "localhost" or "." not in host or f".{host}".endswith(_LOCAL_SUFFIXES):
-        return f"{host} is a local name"
+        return "the host is a local name"
     return None
 
 
@@ -955,7 +1050,7 @@ def _resolver_is_fake_ip() -> bool:
         return answer
     try:
         infos = socket.getaddrinfo(
-            f"unsloth-{secrets.token_hex(12)}.com", 443, type = socket.SOCK_STREAM
+            f"websearch-{secrets.token_hex(12)}.com", 443, type = socket.SOCK_STREAM
         )
         answer = bool(infos) and all(
             ipaddress.ip_address(info[4][0]) in _FAKE_IP_NETWORK for info in infos
@@ -984,12 +1079,13 @@ def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, lis
 
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError) as e:
+    except (OSError, UnicodeError):
         # IDNA encoding rejects a hostname with UnicodeError, not OSError.
-        return False, f"{_RESOLVE_FAILED}: {e}", []
+        # No resolver detail echoed: it can confirm internal naming.
+        return False, f"{_RESOLVE_FAILED}.", []
 
     if not infos:
-        return False, f"{_RESOLVE_FAILED}: no addresses for {hostname!r}", []
+        return False, f"{_RESOLVE_FAILED}.", []
 
     resolved: list[str] = []
     for *_, sockaddr in infos:
@@ -1009,7 +1105,7 @@ def _validate_and_resolve_host(hostname: str, port: int) -> tuple[bool, str, lis
             or ip.is_reserved
             or ip.is_unspecified
         ):
-            return False, f"Blocked: refusing to fetch non-public address {ip}.", []
+            return False, "Blocked: refusing to fetch a non-public address.", []
 
         if sockaddr[0] not in resolved:
             resolved.append(sockaddr[0])
@@ -1203,7 +1299,7 @@ def _resolve_with_budget(hostname: str, port: int, deadline: float | None):
         try:
             result.put(_validate_and_resolve_host(hostname, port))
         except Exception as exc:  # defensive: never let the worker die silently
-            result.put((False, f"{_RESOLVE_FAILED}: {exc}", []))
+            result.put((False, f"{_RESOLVE_FAILED}.", []))
 
     threading.Thread(target=_resolve, name="web-fetch-dns", daemon=True).start()
     while True:
@@ -1451,7 +1547,7 @@ class _ContentDecoder:
 
 def _read_capped_body(
     resp, max_bytes: int, timeout, deadline: float | None, decoder=None,
-    body_window=None, charset=None,
+    body_window=None, charset=None, info: dict | None = None,
 ):
     """Read up to ``max_bytes`` (decoded, with a ``decoder``), enforcing the
     overall budget between chunks.
@@ -1514,6 +1610,8 @@ def _read_capped_body(
                 if empty_reads <= 1000:
                     continue
                 return "Failed to decode the compressed response: no progress", b""
+            if info is not None:
+                info["eof"] = True
             break
         chunks.append(chunk)
         remaining -= len(chunk)
@@ -1580,6 +1678,48 @@ def _is_bot_check(status: int, headers) -> bool:
         return headers.get("cf-cache-status") is None
     return "akamaighost" in server
 
+def _http_error_message(error) -> str:
+    """HTTP error line with bounded, scrubbed server detail and Retry-After."""
+    from html import unescape
+
+    from ._redaction import scrub_message
+
+    code = getattr(error, "code", "?")
+    reason = scrub_message(str(getattr(error, "reason", "") or ""), 80)
+    message = f"Failed to fetch URL: HTTP {code}" + (f" {reason}" if reason else "") + "."
+    headers = getattr(error, "headers", None)
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    if retry_after:
+        message += f" Retry-After: {scrub_message(str(retry_after), 64)}."
+    detail = ""
+    try:
+        raw = error.read(8192) or b""
+    except Exception:
+        raw = b""
+    if raw:
+        label = None
+        try:
+            label = headers.get_content_charset() if headers is not None else None
+        except Exception:
+            label = None
+        codec = _whatwg_codec(label.encode("latin-1", "ignore")) if label else None
+        text = raw.decode(codec or "utf-8", "replace")
+        if "<" in text:
+            text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
+            text = unescape(re.sub(r"<[^>]+>", " ", text))
+        detail = scrub_message(text, 300)
+    if detail:
+        message += f" Server said: {detail}"
+    return message
+
+
+def _close_quietly(resp) -> None:
+    try:
+        resp.close()
+    except Exception:
+        pass
+
+
 def _fetch_url_raw(
     url: str,
     timeout: int = 30,
@@ -1617,8 +1757,14 @@ def _fetch_url_raw(
         current_url = url
         current_host = canonical_host
         profile = random.choice(_BROWSER_PROFILES) if _browser_profile_enabled() else None
+        # Separate budgets: HTTP redirects, meta-refresh hops, and the one
+        # identity retry for an undecodable Content-Encoding.
+        redirect_hops = 0
+        meta_hops = 0
+        identity_retry = False
+        fetch_site = "none"
 
-        for _hop in range(5):
+        while True:
             budget_error = _fetch_budget_exceeded(deadline)
             if budget_error is not None:
                 return budget_error, "", ""
@@ -1699,7 +1845,12 @@ def _fetch_url_raw(
             effective_profile = (
                 None if extra_headers and "User-Agent" in extra_headers else profile
             )
-            headers = _fetch_headers(validated_netloc, effective_profile)
+            headers = _fetch_headers(
+                validated_netloc,
+                effective_profile,
+                accept_encoding="identity" if identity_retry else "gzip, deflate",
+                fetch_site=fetch_site,
+            )
             if extra_headers:
                 headers.update(extra_headers)
             req = urllib.request.Request(request_url, headers=headers)
@@ -1711,23 +1862,46 @@ def _fetch_url_raw(
                 if e.code not in (301, 302, 303, 307, 308):
                     if meta_out is not None:
                         meta_out["bot_check"] = _is_bot_check(e.code, e.headers)
-                    return f"Failed to fetch URL: HTTP {e.code} {getattr(e, 'reason', '')}", "", ""
+                    message = _http_error_message(e)
+                    _close_quietly(e)
+                    return message, "", ""
                 location = e.headers.get("Location")
+                _close_quietly(e)
                 if not location:
                     return "Failed to fetch URL: redirect missing Location header.", "", ""
-                current_url = urljoin(current_url, location)
+                redirect_hops += 1
+                if redirect_hops > 8:
+                    return "Failed to fetch URL: too many redirects.", "", ""
+                target_url = urljoin(current_url, location)
                 # Server-controlled, so never scheme-upgraded; the gate below
                 # reads .port first, so the parse after it cannot raise.
-                allowed, gate_reason, redirect_host = _check_url_access(current_url)
+                allowed, gate_reason, redirect_host = _check_url_access(
+                    target_url, initial=False
+                )
                 if not allowed:
                     return gate_reason, "", ""
-                current_host = redirect_host
+                if cp.scheme == "https" and urlparse(target_url).scheme == "http":
+                    return (
+                        "Blocked: the site tried to redirect from https to "
+                        "plain http, which is refused.",
+                        "",
+                        "",
+                    )
+                fetch_site = "same-origin" if redirect_host == current_host else "cross-site"
+                current_url, current_host = target_url, redirect_host
                 continue
 
             coding = (resp.headers.get("Content-Encoding") or "").strip().lower()
             if coding not in ("", "identity", *_DECODED_CODINGS):
+                # Unknown, brotli, or stacked codings: retry once asking for
+                # identity before giving up.
+                _close_quietly(resp)
+                if not identity_retry:
+                    identity_retry = True
+                    continue
+                safe_coding = re.sub(r"[^a-z0-9, -]", "", coding)[:40]
                 return (
-                    f"Failed to fetch URL: unsupported Content-Encoding {coding[:40]!r}.",
+                    f"Failed to fetch URL: unsupported Content-Encoding {safe_coding!r}.",
                     "",
                     "",
                 )
@@ -1740,6 +1914,11 @@ def _fetch_url_raw(
                 content_type = ""
             else:
                 content_type = (resp.headers.get_content_type() or "").lower()
+            declared_charset = resp.headers.get_content_charset()
+            try:
+                content_length = int(resp.headers.get("Content-Length") or "")
+            except (TypeError, ValueError):
+                content_length = None
 
             # Success: read the capped body enforcing the budget between chunks
             # (see _read_capped_body), so a slow-drip server can't stretch a
@@ -1752,43 +1931,69 @@ def _fetch_url_raw(
                 read_limit = _MAX_HTML_FETCH_BYTES
             else:
                 read_limit = max_bytes
-            body_error, raw_bytes = _read_capped_body(
-                resp,
-                read_limit,
-                timeout,
-                deadline,
-                decoder=decoder,
-                body_window=max_bytes if declared_html else None,
-                charset=resp.headers.get_content_charset() if declared_html else None,
-            )
-            if body_error is not None:
-                return body_error, "", ""
-
-            # A missing or wrong PDF MIME type is common: once the initial
-            # text-sized read identifies PDF magic, finish the bounded download
-            # to reach the EOF xref.
-            if not declared_pdf and _has_pdf_magic(raw_bytes):
-                tail_error, tail = _read_capped_body(
+            read_info: dict = {}
+            try:
+                body_error, raw_bytes = _read_capped_body(
                     resp,
-                    _MAX_PDF_FETCH_BYTES - len(raw_bytes) + 1,
+                    read_limit,
                     timeout,
                     deadline,
                     decoder=decoder,
+                    body_window=max_bytes if declared_html else None,
+                    charset=declared_charset if declared_html else None,
+                    info=read_info,
                 )
-                if tail_error is not None:
-                    return tail_error, "", ""
-                raw_bytes += tail
+                if body_error is not None:
+                    return body_error, "", ""
+
+                # A missing or wrong PDF MIME type is common: once the initial
+                # text-sized read identifies PDF magic, finish the bounded download
+                # to reach the EOF xref.
+                if not declared_pdf and _has_pdf_magic(raw_bytes):
+                    tail_error, tail = _read_capped_body(
+                        resp,
+                        _MAX_PDF_FETCH_BYTES - len(raw_bytes) + 1,
+                        timeout,
+                        deadline,
+                        decoder=decoder,
+                        info=read_info,
+                    )
+                    if tail_error is not None:
+                        return tail_error, "", ""
+                    raw_bytes += tail
+            finally:
+                _close_quietly(resp)
+            if (
+                meta_out is not None
+                and decoder is None
+                and content_length is not None
+                and read_info.get("eof")
+                and len(raw_bytes) < content_length
+            ):
+                # Server promised more bytes than it sent before closing.
+                meta_out["incomplete"] = True
             refresh_url = content_type == "text/html" and _meta_refresh_target(
                 raw_bytes, current_url
             )
             if not refresh_url:
                 break
-            current_url = refresh_url
-            allowed, gate_reason, current_host = _check_url_access(current_url)
+            meta_hops += 1
+            if meta_hops > 3:
+                return "Failed to fetch URL: too many meta-refresh redirects.", "", ""
+            allowed, gate_reason, refresh_host = _check_url_access(
+                refresh_url, initial=False
+            )
             if not allowed:
                 return gate_reason, "", ""
-        else:
-            return "Failed to fetch URL: too many redirects.", "", ""
+            if cp.scheme == "https" and urlparse(refresh_url).scheme == "http":
+                return (
+                    "Blocked: the site tried to redirect from https to "
+                    "plain http, which is refused.",
+                    "",
+                    "",
+                )
+            fetch_site = "same-origin" if refresh_host == current_host else "cross-site"
+            current_url, current_host = refresh_url, refresh_host
 
         is_pdf = declared_pdf or _has_pdf_magic(raw_bytes)
         if is_pdf:
@@ -1836,38 +2041,47 @@ def _fetch_url_raw(
                 content_type,
             )
 
-        declared = resp.headers.get_content_charset()
-        declared_codec = None
-        try:
-            if declared:
-                declared_codec = codecs.lookup(declared).name
-        except (LookupError, ValueError):
-            # ValueError, not only LookupError: a NUL inside the label.
-            declared = None
+        # WHATWG label mapping for the header too (iso-8859-1 means cp1252),
+        # BOM wins over the header, then meta sniffing, then UTF-8.
+        declared_codec = (
+            _whatwg_codec(declared_charset.encode("latin-1", "ignore"))
+            if declared_charset
+            else None
+        )
+        if declared_codec is None and declared_charset:
+            try:
+                candidate = codecs.lookup(declared_charset).name
+            except (LookupError, ValueError):
+                candidate = None
+            # Non-text codecs (base64, hex, zlib, idna, ...) are not charsets.
+            if candidate and candidate not in (
+                "base64-codec", "hex-codec", "zlib-codec", "bz2-codec",
+                "quopri-codec", "uu-codec", "rot-13", "idna", "punycode",
+                "undefined",
+            ):
+                declared_codec = candidate
         bom_codec = next(
             (codec for bom, codec in _UNICODE_BOM_CODECS if raw_bytes.startswith(bom)),
             None,
         )
-        fallback_codec = (
+        codec = (
             bom_codec
+            or declared_codec
             or _sniff_meta_charset(raw_bytes[:_META_CHARSET_SCAN_BYTES], content_type)
             or "utf-8"
         )
         try:
-            raw_html = raw_bytes.decode(declared or fallback_codec, errors="replace")
+            raw_html = raw_bytes.decode(codec, errors="replace")
         except (LookupError, ValueError):
-            # Decode fails for base64, hex, zlib (not text codecs), undefined,
-            # and idna with errors=replace.
-            declared = None
             declared_codec = None
-            raw_html = raw_bytes.decode(fallback_codec, errors="replace")
+            raw_html = raw_bytes.decode("utf-8", errors="replace")
 
         # Catch mislabeled or unlabeled binary, including valid UTF-8 controls.
         if _looks_binary(raw_html):
             # Rescue undeclared cp1252 only when the bytes have text structure.
             alt = (
                 raw_bytes.decode("cp1252", "replace")
-                if declared_codec in (None, "iso8859-1")
+                if declared_codec in (None, "iso8859-1", "cp1252")
                 and _has_single_byte_text_evidence(raw_bytes)
                 else None
             )
@@ -1882,9 +2096,19 @@ def _fetch_url_raw(
 
         return None, raw_html, content_type
     except _HTTPError as e:
-        return f"Failed to fetch URL: HTTP {e.code} {getattr(e, 'reason', '')}", "", ""
+        message = _http_error_message(e)
+        _close_quietly(e)
+        return message, "", ""
     except Exception as e:
-        return f"Failed to fetch URL: {e}", "", ""
+        # Scrubbed: exception text can quote the pinned URL or proxy creds.
+        from ._redaction import scrub_message
+
+        detail = scrub_message(str(e), 200)
+        return (
+            f"Failed to fetch URL: {detail}" if detail else "Failed to fetch URL.",
+            "",
+            "",
+        )
 
 
 def _looks_like_html(body: str) -> bool:
@@ -2412,7 +2636,7 @@ def _usable_search_results(results):
         r
         for r in results
         if isinstance(r, dict)
-        and _check_url_access(str(r.get("href") or "").strip())[0]
+        and _check_url_access(str(r.get("href") or "").strip(), initial=False)[0]
     ]
 
 

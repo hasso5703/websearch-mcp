@@ -435,6 +435,8 @@ def scrub_message(text: str, limit: int = 500) -> str:
     text = _SCRUB_URL_USERINFO.sub(r"\1", text)
     text = _SCRUB_CREDENTIAL_PARAM.sub(r"\1[redacted]", text)
     text = _SCRUB_BEARER_BASIC.sub(r"\1 [redacted]", text)
+    # Whole URLs go too: engine/proxy/pinned-IP URLs have no place in errors.
+    text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://\S+", "[url]", text)
     text = " ".join(text.split())
     return text[:limit]
 
