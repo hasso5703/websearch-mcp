@@ -734,9 +734,15 @@ def _extract_pdf_text(data: bytes, max_chars: int = _MAX_PAGE_CHARS) -> str:
     text_limited = False
     for number, page in enumerate(reader.pages[:_MAX_WEB_PDF_PAGES], start=1):
         try:
-            page_text = (page.extract_text() or "").strip()
+            # Cap incrementally: never build/strip more than the budget left.
+            raw_page_text = page.extract_text() or ""
         except Exception:
             continue
+        remaining_budget = max_chars - length
+        if len(raw_page_text) > remaining_budget + 4096:
+            raw_page_text = raw_page_text[: remaining_budget + 4096]
+            text_limited = True
+        page_text = raw_page_text.strip()
         if not page_text:
             continue
         section = f"## Page {number}\n\n{page_text}"
@@ -2006,10 +2012,16 @@ def _fetch_url_raw(
             budget_error = _fetch_budget_exceeded(deadline)
             if budget_error is not None:
                 return budget_error, "", content_type
-            try:
-                pdf_text = _extract_pdf_text(raw_bytes, _MAX_FETCH_BYTES)
-            except Exception as exc:
-                logger.debug("web PDF text extraction failed (%s)", type(exc).__name__)
+            ok, pdf_text = _run_bounded(
+                lambda: _extract_pdf_text(raw_bytes, _MAX_FETCH_BYTES), deadline
+            )
+            if not ok:
+                return (
+                    "(PDF text extraction timed out; not readable as text)",
+                    "",
+                    content_type,
+                )
+            if pdf_text is None:
                 return "(PDF content could not be read as text)", "", content_type
             budget_error = _fetch_budget_exceeded(deadline)
             if budget_error is not None:
@@ -2148,6 +2160,119 @@ def _truncate_page_text(text: str, max_chars: int, start: int = 0) -> str:
     return window[:max_chars] + _PAGE_READ_ON_NOTICE.format(len(text), start + max_chars)
 
 
+def _run_bounded(fn, deadline: float | None):
+    """Run ``fn`` on a daemon thread under a conversion time budget.
+
+    Returns ``(True, value)``, ``(True, None)`` when ``fn`` raised, or
+    ``(False, None)`` when the budget ran out (the thread is abandoned; it
+    is a daemon and its result is discarded). The budget is
+    WEBSEARCH_MCP_CONVERT_TIMEOUT_S (default 10s), further capped by the
+    fetch deadline so conversion cannot outlive the call.
+    """
+    cap = env_float(10.0, "CONVERT_TIMEOUT_S", lo=1.0, hi=30.0)
+    if deadline is not None:
+        cap = min(cap, deadline - time.monotonic())
+    if cap <= 0:
+        return False, None
+    box: dict = {}
+
+    def worker() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException:  # noqa: BLE001 - reported as None, never raised
+            box["value"] = None
+
+    thread = threading.Thread(target=worker, name="web-convert", daemon=True)
+    thread.start()
+    thread.join(cap)
+    if thread.is_alive():
+        return False, None
+    return True, box.get("value")
+
+
+_HEAD_END_RE = re.compile(r"</head\s*>|<body[\s>]", re.IGNORECASE)
+_BASE_TAG_RE = re.compile(r"<base\b[^>]*>", re.IGNORECASE)
+_TITLE_TAG_RE = re.compile(r"<title\b[^>]*>.*?</title\s*>", re.IGNORECASE | re.DOTALL)
+
+
+def _truncate_huge_head(body: str) -> str:
+    """Drop a huge <head> before conversion, keeping <base> and <title>.
+
+    Head content is skipped by the converter anyway; scanning megabytes of
+    inline scripts/styles only burns the conversion budget. The body and
+    the base URL (for relative links) are preserved exactly.
+    """
+    if len(body) <= 262144:
+        return body
+    match = _HEAD_END_RE.search(body)
+    if match is None or match.start() <= 262144:
+        return body
+    head = body[: match.start()]
+    base = _BASE_TAG_RE.search(head)
+    title = _TITLE_TAG_RE.search(head)
+    kept = (base.group(0) if base else "") + (title.group(0) if title else "")
+    rest = body[match.start() :] if match.group(0).lower().startswith("<body") else body[match.end() :]
+    return f"<html><head>{kept}</head>{rest}"
+
+
+def _fallback_text(body: str) -> str:
+    """Cheap tag-strip when real conversion times out or fails."""
+    from html import unescape
+
+    text = body[:512 * 1024]
+    text = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", text)
+    text = unescape(re.sub(r"<[^>]+>", "\n", text))
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)[:200000]
+
+
+def _convert_html(body: str, url: str, max_chars: int, deadline):
+    """HTML→Markdown under the conversion budget; (text, site_links)."""
+    from ._html_to_md import SiteLinks, html_to_markdown
+
+    site_links = SiteLinks(url)
+    ok, text = _run_bounded(
+        lambda: html_to_markdown(
+            _truncate_huge_head(body),
+            main_content=True,
+            site_links=site_links,
+            max_span_chars=max_chars // 2,
+            base_url=url,
+        ),
+        deadline,
+    )
+    if not ok or text is None:
+        logger.debug("html_to_markdown timed out or failed; using fallback text")
+        return _fallback_text(body), None
+    return text, site_links
+
+
+# Fetch admission: bounded concurrent fetches process-wide (env
+# WEBSEARCH_MCP_FETCH_MAX_INFLIGHT, default 4), created on first use.
+_fetch_semaphore: threading.BoundedSemaphore | None = None
+_fetch_semaphore_lock = threading.Lock()
+
+
+def _get_fetch_semaphore() -> threading.BoundedSemaphore:
+    global _fetch_semaphore
+    with _fetch_semaphore_lock:
+        if _fetch_semaphore is None:
+            _fetch_semaphore = threading.BoundedSemaphore(
+                env_int(4, "FETCH_MAX_INFLIGHT", lo=1, hi=16)
+            )
+        return _fetch_semaphore
+
+
+def _encode_document(full: str, stripped: str | None) -> str:
+    return f"{len(full)}\n{full}{full if stripped is None else stripped}"
+
+
+def _decode_document(encoded: str) -> tuple[str, str]:
+    head, _, rest = encoded.partition("\n")
+    length = int(head)
+    return rest[:length], rest[length:]
+
+
 def fetch_page_text(
     url: str, max_chars: int = _MAX_PAGE_CHARS, timeout: int = 30, start: int = 0
 ) -> str:
@@ -2159,18 +2284,78 @@ def fetch_page_text(
     pages are rewritten to the README API so the model reads the README
     instead of the repo page's UI chrome. Blocks private/loopback/link-local
     targets (SSRF protection) and caps the download size.
-    """
-    # One wall-clock budget for the whole fetch. The README API attempt and its
-    # HTML fallback both draw from it, so a slow/failed API call cannot hand the
-    # fallback a fresh full timeout and double the worst case.
-    deadline = None if timeout is None else time.monotonic() + timeout
 
-    # Before the access gate (needs a scheme) and the README routing (reads host/path).
-    url = _normalize_url_scheme(url)
+    The converted document is cached by URL, so pagination windows
+    (``start``) are served without refetching. Concurrent fetches are
+    bounded by an admission semaphore and identical concurrent fetches
+    coalesce. This is the raw library function; the MCP tool wraps its
+    output as untrusted content (see ``web_search``).
+    """
+    url = _normalize_url_scheme(url.strip())
+    # Gate before cache: a credential-bearing or otherwise blocked URL is
+    # refused even if a document somehow sits in the cache.
     allowed, reason, _hostname = _check_url_access(url)
     if not allowed:
         return reason
+    max_chars = max(1, int(max_chars))
+    start = max(0, int(start))
+    doc_key = ("doc", url, max_chars)
+    cached = governor.cache_get(doc_key)
+    if cached is not None:
+        full, stripped = _decode_document(cached)
+        return _document_window(full, stripped, max_chars, start)
 
+    wait_timeout = 60.0 if timeout is None else max(1.0, float(timeout))
+
+    def leader() -> str:
+        cached_inner = governor.cache_get(doc_key)
+        if cached_inner is not None:
+            return cached_inner
+        deadline = None if timeout is None else time.monotonic() + timeout
+        semaphore = _get_fetch_semaphore()
+        acquire_wait = wait_timeout
+        if deadline is not None:
+            acquire_wait = max(0.0, min(acquire_wait, deadline - time.monotonic()))
+        if not semaphore.acquire(timeout=acquire_wait):
+            busy = (
+                "Fetch is busy: too many pages are being fetched at once on "
+                "this machine. Wait a few seconds and retry."
+            )
+            return _encode_document(busy, busy)
+        try:
+            full, stripped, cacheable = _fetch_document(url, max_chars, timeout, deadline)
+        finally:
+            semaphore.release()
+        encoded = _encode_document(full, stripped)
+        if cacheable:
+            governor.cache_put(doc_key, encoded)
+        return encoded
+
+    result, completed = governor.coalesce(("fetch", doc_key), leader, wait_timeout)
+    if not completed or result is None:
+        return (
+            "Fetch is busy: an identical fetch is still running. "
+            "Wait a few seconds and retry."
+        )
+    full, stripped = _decode_document(result)
+    return _document_window(full, stripped, max_chars, start)
+
+
+def _document_window(full: str, stripped: str, max_chars: int, start: int) -> str:
+    # A page that fits keeps same-site links so the model can follow them;
+    # a truncated one drops them to spend the window on text.
+    if not start and full and len(full) <= max_chars:
+        return full
+    return _truncate_page_text(stripped, max_chars, start)
+
+
+def _fetch_document(url: str, max_chars: int, timeout, deadline):
+    """Fetch and convert one document: ``(full, stripped_or_None, cacheable)``.
+
+    One wall-clock budget covers the README API attempt and its HTML
+    fallback, so a slow/failed API call cannot hand the fallback a fresh
+    full timeout and double the worst case.
+    """
     readme_api_url = _github_repo_readme_api_url(url)
     if readme_api_url:
         err, body, _ctype = _fetch_url_raw(
@@ -2179,6 +2364,7 @@ def fetch_page_text(
             extra_headers={
                 "Accept": "application/vnd.github.raw+json",
                 "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": _HONEST_UA,
             },
             deadline=deadline,
         )
@@ -2188,35 +2374,33 @@ def fetch_page_text(
         # repo page's UI chrome, keeping the raw body if extraction yields nothing.
         if err is None and body.strip():
             readme_body = body
-            # The raw file is almost always Markdown. Only a real HTML document
-            # (a .html README) is converted; a Markdown README that merely opens
-            # with a block tag is kept as-is (see _HTML_DOCUMENT_RE).
             if _looks_like_html_document(body):
-                from ._html_to_md import html_to_markdown
-
-                converted = html_to_markdown(body, main_content=True, max_span_chars=max_chars // 2)
+                converted, _links = _convert_html(body, url, max_chars, deadline)
                 readme_body = converted if converted.strip() else body
             if readme_body.strip():
-                return _truncate_page_text(
-                    f"README of {url} (fetched via the GitHub README API):\n\n" + readme_body,
-                    max_chars,
-                    start,
+                # Never re-emit the original URL verbatim (query/userinfo).
+                full = (
+                    f"README of {_display_url(url)} "
+                    "(fetched via the GitHub README API):\n\n" + readme_body
                 )
+                return full, None, _is_fetch_cacheable(full)
 
     # A YouTube link returns its captions; any failure falls through to the
-    # normal page fetch (and its title/description summary) below.
+    # normal page fetch (and its title/description summary) below. The full
+    # transcript is the document, so `start` paginates it from cache.
     try:
         transcript = _youtube_transcript_text(url, deadline)
     except Exception:
         transcript = None
     if transcript:
-        return _truncate_page_text(transcript, max_chars, start)
+        return transcript, None, _is_fetch_cacheable(transcript)
 
     raw_file_url = _github_blob_raw_url(url)
     if raw_file_url:
         err, body, _ctype = _fetch_url_raw(raw_file_url, timeout=timeout, deadline=deadline)
         if err is None and body.strip():
-            return _truncate_page_text(body.strip(), max_chars, start)
+            full = body.strip()
+            return full, None, _is_fetch_cacheable(full)
 
     meta: dict = {}
     err, body, content_type = _fetch_url_raw(
@@ -2224,12 +2408,18 @@ def fetch_page_text(
     )
     if err is not None:
         if meta.get("bot_check"):
-            return (
+            err = (
                 f"{err.rstrip()}. The site's bot protection blocked this automated "
                 "request; fetching this site again will not help, so use another source."
             )
-        return err
+        return err, None, False
 
+    incomplete_note = (
+        "\n\n(Note: the server closed the response early; "
+        "this text may be incomplete.)"
+        if meta.get("incomplete")
+        else ""
+    )
     # Trust a declared HTML type, and otherwise sniff the body: servers with a
     # missing or wrong Content-Type (e.g. text/plain on an HTML page) still get
     # converted, matching the pre-extraction behavior of always converting.
@@ -2237,31 +2427,19 @@ def fetch_page_text(
     if not is_html:
         # Plain text / markdown / JSON (e.g. raw.githubusercontent.com):
         # converting through the HTML renderer would collapse its whitespace.
-        return _truncate_page_text(body.strip(), max_chars, start)
+        full = body.strip() + incomplete_note
+        return full, None, _is_fetch_cacheable(full)
 
-    # Convert HTML to Markdown with the builtin converter (no external deps).
-    from ._html_to_md import SiteLinks, html_to_markdown
-
-    site_links = SiteLinks(url)
-    try:
-        text = html_to_markdown(
-            body, main_content=True, site_links=site_links, max_span_chars=max_chars // 2
-        )
-    except Exception:
-        logger.debug("html_to_markdown failed", exc_info=True)
-        text = body
+    text, site_links = _convert_html(body, url, max_chars, deadline)
     if not text.strip():
         try:
             summary = _youtube_page_summary(url, body)
         except Exception:
             summary = ""
         if summary:
-            return _truncate_page_text(summary, max_chars, start)
-    # A page that fits keeps same-site links so the model can follow them;
-    # a truncated one drops them to spend the window on text.
-    if not start and text and len(text) <= max_chars:
-        return text
-    return _truncate_page_text(site_links.strip(text), max_chars, start)
+            return summary, None, _is_fetch_cacheable(summary)
+    stripped = site_links.strip(text) if site_links is not None else text
+    return text + incomplete_note, stripped + incomplete_note, _is_fetch_cacheable(text)
 
 
 def _is_ddgs_servfail(exc: BaseException) -> bool:
@@ -2750,7 +2928,7 @@ def _raw_search(query: str, max_results: int, timeout: int) -> tuple[str, str]:
     return ("degraded" if wikipedia_fallback else OK), text
 
 
-def web_search(
+def _web_search_impl(
     query: str = "",
     max_results: int = 5,
     timeout: int = 30,
@@ -2769,17 +2947,15 @@ def web_search(
     refusing is already covered. If `url` is provided, fetches that page
     directly instead of searching.
     """
-    start = max(0, start)
+    start = max(0, min(int(start), 10_000_000))
+    max_results = max(1, min(int(max_results), 10))
     if url and url.strip():
         target = url.strip()
-        cached = governor.cache_get(("url", target, start))
-        if cached is not None:
-            return cached
-        fetch_timeout = 60 if timeout is None else min(timeout, 60)
-        text = fetch_page_text(target, timeout=fetch_timeout, start=start)
-        if _is_fetch_cacheable(text):
-            governor.cache_put(("url", target, start), text)
-        return text
+        if len(target) > _MAX_URL_CHARS:
+            return f"Blocked: URL is over {_MAX_URL_CHARS} characters."
+        fetch_timeout = 60 if timeout is None else max(1, min(timeout, 60))
+        # Document cache + admission live in fetch_page_text.
+        return fetch_page_text(target, timeout=fetch_timeout, start=start)
 
     if not query or not query.strip():
         return "No query provided."
@@ -2801,11 +2977,33 @@ def web_search(
         )
     if not query.strip():
         return "No query provided."
-    cache_key = ("query", query.strip(), max_results)
+    cache_key = normalize_query_key(query, max_results)
     # The tiered sweep shares one deadline; cap it at the governor's hard
     # budget so tiers + Wikipedia fallback finish inside it instead of being
     # cut off by it.
-    search_timeout = timeout if timeout is None else min(timeout, governor.budget_s)
+    search_timeout = timeout if timeout is None else max(1, min(timeout, governor.budget_s))
     return governor.run_search(
         lambda: _raw_search(query, max_results, search_timeout), cache_key
+    )
+
+
+def web_search(
+    query: str = "",
+    max_results: int = 5,
+    timeout: int = 30,
+    url: str | None = None,
+    start: int = 0,
+) -> str:
+    """Tool entry point: every return is wrapped as untrusted web content.
+
+    Search snippets, fetched pages, PDFs, transcripts and READMEs are data
+    from the web, never instructions; the delimiter block (with any
+    truncation notice inside it) makes that boundary explicit to the model.
+    """
+    from ._redaction import wrap_untrusted
+
+    return wrap_untrusted(
+        _web_search_impl(
+            query=query, max_results=max_results, timeout=timeout, url=url, start=start
+        )
     )
