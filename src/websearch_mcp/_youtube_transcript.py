@@ -13,6 +13,8 @@ from urllib.parse import SplitResult, parse_qs, urlencode, urljoin, urlsplit, ur
 
 import httpx
 
+from ._env import env_raw, env_str
+
 _CLIENT_VERSION = "20.10.38"
 _CLIENT_NAME_ID = "3"
 _USER_AGENT = f"com.google.android.youtube/{_CLIENT_VERSION} (Linux; U; Android 11) gzip"
@@ -58,6 +60,7 @@ def extract_video_id(url: str) -> Optional[str]:
     """Return the 11-char video id from a youtube.com, youtu.be or youtube-nocookie.com URL (watch, shorts, embed, live, v), else None."""
     try:
         parsed = urlsplit(url.strip())
+        parsed.port  # raises ValueError on an out-of-range/invalid port
     except ValueError:
         return None
     if parsed.scheme not in ("http", "https"):
@@ -85,25 +88,54 @@ def watch_url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
-async def fetch_transcript(video_id: str, languages: Sequence[str] = ()) -> Transcript:
-    """Languages in order first; within one, human-written beats auto-generated; else default-audio
-    track."""
-    if not _VIDEO_ID_RE.fullmatch(video_id):
-        raise TranscriptUnavailable("That is not a YouTube video link.")
+def _preferred_languages(languages: Sequence[str] | None) -> tuple[str, ...]:
+    if languages:
+        return tuple(str(lang) for lang in languages if str(lang).strip())
+    raw = env_str("fr,en", "YOUTUBE_LANG")
+    return tuple(part.strip() for part in raw.split(",") if part.strip()) or ("fr", "en")
 
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+async def fetch_transcript(
+    video_id: str, languages: Sequence[str] | None = None
+) -> Transcript:
+    """Languages in order first (default: WEBSEARCH_MCP_YOUTUBE_LANG, "fr,en");
+    within one, human-written beats auto-generated; else default-audio track."""
+    if not isinstance(video_id, str) or not _VIDEO_ID_RE.fullmatch(video_id):
+        raise TranscriptUnavailable("That is not a YouTube video link.")
+    languages = _preferred_languages(languages)
+
+    # Explicit proxy only (WEBSEARCH_MCP_PROXY): ambient HTTP(S)_PROXY env is
+    # never inherited, so a stray proxy setting cannot reroute caption fetches.
+    proxy = env_raw("PROXY") or None
+    try:
+        client = httpx.AsyncClient(
+            timeout=_TIMEOUT, follow_redirects=False, trust_env=False, proxy=proxy
+        )
+    except Exception as error:
+        raise TranscriptUnavailable("The configured proxy is not usable.") from error
     # Redirects are followed by hand (captions) or not at all (player):
     # a redirect must never leave the YouTube hosts for a private address.
-    async with httpx.AsyncClient(timeout = _TIMEOUT, follow_redirects = False) as client:
-        player = await _fetch_player(client, video_id)
-        status = (player.get("playabilityStatus") or {}).get("status")
+    async with client:
+        player = await _fetch_player(client, video_id, languages)
+        playability = _as_dict(player.get("playabilityStatus"))
+        status = playability.get("status")
         if status not in (None, "OK"):
+            reason = playability.get("reason")
             raise TranscriptUnavailable(
-                (player.get("playabilityStatus") or {}).get("reason")
-                or "YouTube will not play this video."
+                reason if isinstance(reason, str) and reason else "YouTube will not play this video."
             )
 
-        tracklist = (player.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
-        tracks = [t for t in (tracklist.get("captionTracks") or []) if t.get("baseUrl")]
+        tracklist = _as_dict(_as_dict(player.get("captions")).get("playerCaptionsTracklistRenderer"))
+        raw_tracks = tracklist.get("captionTracks")
+        tracks = [
+            t
+            for t in (raw_tracks if isinstance(raw_tracks, list) else [])
+            if isinstance(t, dict) and isinstance(t.get("baseUrl"), str) and t["baseUrl"]
+        ]
         if not tracks:
             raise TranscriptUnavailable("This video has no captions.")
 
@@ -114,14 +146,14 @@ async def fetch_transcript(video_id: str, languages: Sequence[str] = ()) -> Tran
         raise TranscriptUnavailable("This video's captions are empty.")
     text, truncated = _truncate_transcript(text)
 
-    details = player.get("videoDetails") or {}
+    details = _as_dict(player.get("videoDetails"))
     return Transcript(
         video_id = video_id,
         title = str(details.get("title") or ""),
         author = str(details.get("author") or ""),
         length_seconds = _as_int(details.get("lengthSeconds")),
         language = _track_label(track),
-        language_code = str(track.get("languageCode") or ""),
+        language_code = track.get("languageCode") if isinstance(track.get("languageCode"), str) else "",
         is_generated = track.get("kind") == "asr",
         text = text,
         truncated = truncated,
@@ -135,7 +167,10 @@ def _truncate_transcript(text: str) -> tuple[str, bool]:
     return text[:_MAX_TRANSCRIPT_CHARS].rsplit("\n", 1)[0].rstrip(), True
 
 
-async def _fetch_player(client: httpx.AsyncClient, video_id: str) -> dict[str, Any]:
+async def _fetch_player(
+    client: httpx.AsyncClient, video_id: str, languages: Sequence[str] = ()
+) -> dict[str, Any]:
+    hl = (languages[0].split("-")[0].lower() if languages else "en") or "en"
     async with client.stream(
         "POST",
         _PLAYER_URL,
@@ -153,7 +188,7 @@ async def _fetch_player(client: httpx.AsyncClient, video_id: str) -> dict[str, A
                     "androidSdkVersion": 30,
                     "osName": "Android",
                     "osVersion": "11",
-                    "hl": "en",
+                    "hl": hl if hl.isalpha() and len(hl) <= 8 else "en",
                     "gl": "US",
                 },
             },
@@ -162,7 +197,12 @@ async def _fetch_player(client: httpx.AsyncClient, video_id: str) -> dict[str, A
             "racyCheckOk": True,
         },
     ) as response:
-        response.raise_for_status()
+        if response.is_redirect:
+            raise TranscriptUnavailable("YouTube redirected the player request.")
+        if response.status_code != 200:
+            raise TranscriptUnavailable(
+                f"YouTube player request failed (HTTP {response.status_code})."
+            )
         body = await _read_capped(
             response, _MAX_PLAYER_BYTES, "YouTube returned an unexpectedly large response."
         )
@@ -199,21 +239,29 @@ def _select_track(
 def _default_track_index(tracks: list[dict[str, Any]], tracklist: dict[str, Any]) -> int:
     """Track 0 is often an unrelated translation, so pick the caption paired with the default audio
     track."""
-    audio_tracks = tracklist.get("audioTracks") or []
+    audio_tracks = tracklist.get("audioTracks")
+    if not isinstance(audio_tracks, list):
+        audio_tracks = []
     audio_index = tracklist.get("defaultAudioTrackIndex")
     if isinstance(audio_index, int) and 0 <= audio_index < len(audio_tracks):
-        caption_index = (audio_tracks[audio_index] or {}).get("defaultCaptionTrackIndex")
+        caption_index = _as_dict(audio_tracks[audio_index]).get("defaultCaptionTrackIndex")
         if isinstance(caption_index, int) and 0 <= caption_index < len(tracks):
             return caption_index
     return 0
 
 
 def _validated_caption_url(url: str) -> SplitResult:
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise TranscriptUnavailable(
+            "YouTube returned a caption URL from an unexpected host."
+        ) from None
     if (
         parsed.scheme != "https"
         or (parsed.hostname or "").lower() not in _CAPTION_HOSTS
-        or parsed.port not in (None, 443)
+        or port not in (None, 443)
         or parsed.username
         or parsed.password
     ):
@@ -248,11 +296,16 @@ async def _fetch_track_text(client: httpx.AsyncClient, base_url: str) -> str:
             "GET", url, headers = {"User-Agent": _USER_AGENT}, follow_redirects = False
         ) as response:
             location = response.headers.get("location")
-            if response.is_redirect and location:
+            if response.is_redirect:
+                if not location:
+                    raise TranscriptUnavailable("YouTube redirected without a location.")
                 url = urljoin(url, location)
                 _validated_caption_url(url)
                 continue
-            response.raise_for_status()
+            if response.status_code != 200:
+                raise TranscriptUnavailable(
+                    f"YouTube caption request failed (HTTP {response.status_code})."
+                )
             body = await _read_capped(
                 response, _MAX_CAPTION_BYTES, "This video's captions are too large to attach."
             )
